@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "UstaTap",
+    "slug": "ustatap",
+    "version": "1.0.0",
+    "orientation": "default",
+    "userInterfaceStyle": "light",
+    "scheme": "ustatap",
+    "icon": "./assets/icon.png",
+    "splash": {
+      "image": "./assets/splash.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#F5F7FC"
+    },
+    "ios": {
+      "bundleIdentifier": "com.ustatap.app",
+      "supportsTablet": true,
+      "infoPlist": {
+        "ITSAppUsesNonExemptEncryption": false
+      }
+    },
+    "android": {
+      "package": "com.ustatap.app",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#2854EF"
+      },
+      "blockedPermissions": ["android.permission.RECORD_AUDIO", "android.permission.CAMERA"]
+    },
+    "web": {
+      "favicon": "./assets/favicon.png",
+      "bundler": "metro",
+      "output": "single",
+      "name": "UstaTap",
+      "shortName": "UstaTap"
+    },
+    "plugins": [
+      "expo-secure-store",
+      ["expo-image-picker", {
+        "photosPermission": "UstaTap uses selected photos to publish work in your professional portfolio.",
+        "cameraPermission": false,
+        "microphonePermission": false
+      }]
+    ]
+  }
+}

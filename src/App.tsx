@@ -1,0 +1,426 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { AppState, BackHandler, Image, Linking, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import { ArrowRight, Bookmark, Check, Globe2, Hammer, Home, MessageCircle, Search, UserRound } from 'lucide-react-native';
+import { LinearGradient } from 'expo-linear-gradient';
+import { AccountScreen, ChatScreen } from './Account';
+import { Admin } from './Admin';
+import { Discover } from './Discover';
+import { ProfessionalScreen, ProjectScreen } from './Profiles';
+import { api, ApiError, type Catalog, type Session, type User } from './api';
+import { allFilters, type Filters } from './discovery';
+import { languages, localizedPlace, translate, type Locale } from './i18n';
+import { LiveProvider } from './live';
+import { RulesProvider } from './Terms';
+import { readPreference, readSession, writePreference, writeSession } from './storage';
+import { colors, contentWidth, type T } from './theme';
+
+const emptyCatalog: Catalog = { cities: [], categories: [], packages: [] };
+const welcomePhoto = require('../assets/hero.jpg');
+const legalPages = [
+  { label: 'legalPrivacy', url: process.env.EXPO_PUBLIC_PRIVACY_URL },
+  { label: 'legalTerms', url: process.env.EXPO_PUBLIC_TERMS_URL },
+  { label: 'legalSupport', url: process.env.EXPO_PUBLIC_SUPPORT_URL },
+].filter((page): page is { label: string; url: string } => typeof page.url === 'string' && /^https:\/\//i.test(page.url));
+
+type Tab = 'home' | 'search' | 'saved' | 'chat' | 'account';
+type Route =
+  | { name: 'welcome' }
+  | { name: 'home' | 'search' | 'saved' }
+  | { name: 'chat'; conversationId?: string }
+  | { name: 'account'; mode?: 'login' | 'register'; role?: 'customer' | 'professional'; deletion?: boolean }
+  | { name: 'professional' | 'project'; id: string; previous: Route };
+
+const tabs = [
+  { name: 'home', Icon: Home },
+  { name: 'search', Icon: Search },
+  { name: 'saved', Icon: Bookmark },
+  { name: 'chat', Icon: MessageCircle },
+  { name: 'account', Icon: UserRound },
+] as const;
+
+function initialRoute(): Route {
+  if (Platform.OS !== 'web') return { name: 'welcome' };
+  const path = globalThis.location?.pathname;
+  if (path === '/account-deletion' || path === '/account-deletion/') return { name: 'account', deletion: true };
+  return { name: 'home' };
+}
+
+function activeTab(route: Route): Tab {
+  if (route.name === 'professional' || route.name === 'project') return activeTab(route.previous);
+  return route.name === 'welcome' ? 'home' : route.name;
+}
+
+function Brand({ onPress }: { onPress: () => void }) {
+  return (
+    <Pressable accessibilityLabel="UstaTap" accessibilityRole="button" onPress={onPress} style={styles.brand}>
+      <View style={styles.brandIcon}><Hammer size={20} color="white" strokeWidth={2.3} /></View>
+      <Text style={styles.brandWord}>Usta<Text style={styles.brandAccent}>Tap</Text></Text>
+    </Pressable>
+  );
+}
+
+function TabBar({ selected, navigate, t, compact }: {
+  selected: Tab; navigate: (tab: Tab) => void; t: T; compact: boolean;
+}) {
+  return (
+    <View style={compact ? styles.mobileTabs : styles.desktopTabs} accessibilityRole="tablist">
+      {(compact ? tabs : tabs.slice(0, 4)).map(({ name, Icon }) => (
+        <Pressable accessibilityRole="tab" key={name} accessibilityState={{ selected: selected === name }} onPress={() => navigate(name)} style={({ pressed }) => [
+          compact ? styles.mobileTab : styles.desktopTab,
+          selected === name && (compact ? styles.mobileActive : styles.desktopActive),
+          pressed && styles.pressed,
+        ]}>
+          <Icon size={compact ? 20 : 16} color={selected === name ? colors.primary : colors.muted} strokeWidth={selected === name ? 2.35 : 1.9} />
+          <Text numberOfLines={1} style={[
+            compact ? styles.mobileTabText : styles.desktopTabText,
+            selected === name && styles.tabTextActive,
+          ]}>{t('nav.' + name)}</Text>
+        </Pressable>
+      ))}
+    </View>
+  );
+}
+
+function Welcome({ t, onStart, onLogin }: { t: T; onStart: () => void; onLogin: () => void }) {
+  return (
+    <View style={styles.welcome}>
+      <Image source={welcomePhoto} style={StyleSheet.absoluteFill} resizeMode="cover" />
+      <LinearGradient
+        pointerEvents="none"
+        colors={['#101E3E22', '#101E3E38', '#101E3E', '#101E3E']}
+        locations={[0, 0.36, 0.74, 1]}
+        style={StyleSheet.absoluteFill}
+      />
+      <View style={styles.welcomeContent}>
+        <Text accessibilityRole="header" style={styles.welcomeTitle}>{t('heroLine1')}{'\n'}<Text style={styles.welcomeAccent}>{t('heroLine2')}</Text></Text>
+        <Text style={styles.welcomeCopy}>{t('heroBody')}</Text>
+        <Pressable accessibilityRole="button" onPress={onStart} style={styles.welcomeAction}>
+          <Text style={styles.loginText}>{t('welcomeAction')}</Text><ArrowRight size={18} color="white" />
+        </Pressable>
+        <Pressable accessibilityRole="button" onPress={onLogin} style={styles.welcomeSignIn}>
+          <Text style={styles.loginText}>{t('login')}</Text>
+        </Pressable>
+      </View>
+    </View>
+  );
+}
+
+function Shell() {
+  const { width } = useWindowDimensions();
+  const compact = width < 815;
+  const [route, setRoute] = useState<Route>(initialRoute);
+  const [filters, setFilters] = useState<Filters>(allFilters);
+  const [catalog, setCatalog] = useState<Catalog>(emptyCatalog);
+  const [locale, setLocale] = useState<Locale>('az');
+  const [localeMenu, setLocaleMenu] = useState(false);
+  const [session, setSession] = useState<Session | null>(null);
+  const [saved, setSaved] = useState<string[]>([]);
+  const [demo, setDemo] = useState(false);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const returnAfterLogin = useRef<Route | null>(null);
+  const t: T = (key, vars) => translate(locale, key, vars);
+  const localizedCatalog = {
+    ...catalog,
+    cities: catalog.cities.map((city) => ({
+      ...localizedPlace(city, t),
+      localities: city.localities.map((locality) => localizedPlace(locality, t)),
+    })),
+  };
+
+  const fetchCatalog = useCallback(async () => {
+    const [data, health] = await Promise.allSettled([
+      api<Catalog>('/catalog'),
+      api<{ demo?: boolean; demoMode?: boolean }>('/health'),
+    ]);
+    if (data.status === 'fulfilled') setCatalog(data.value);
+    if (health.status === 'fulfilled') setDemo(Boolean(health.value.demo ?? health.value.demoMode));
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void fetchCatalog();
+    const subscription = AppState.addEventListener('change', (state) => { if (state === 'active') void fetchCatalog(); });
+    const interval = setInterval(() => void fetchCatalog(), 60_000);
+    void Promise.all([
+      readPreference<Locale>('locale', 'az'),
+      readPreference<string[]>('saved', []),
+      readPreference('welcomed', false),
+      readSession(),
+    ]).then(async ([storedLocale, storedSaved, welcomed, storedSession]) => {
+      if (!active) return;
+      if (languages.some(({ id }) => id === storedLocale)) setLocale(storedLocale);
+      if (Array.isArray(storedSaved)) setSaved(storedSaved.filter((id) => typeof id === 'string'));
+      if (storedSession) {
+        try {
+          const user = await api<User>('/me', { token: storedSession.token });
+          if (active) setSession({ token: storedSession.token, user });
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 401) void writeSession(null).catch(() => {});
+        }
+      }
+      if (active) {
+        if (welcomed || storedSession) setRoute((current) => current.name === 'welcome' ? { name: 'home' } : current);
+        setHasLoaded(true);
+      }
+    });
+    return () => { active = false; subscription.remove(); clearInterval(interval); };
+  }, [fetchCatalog]);
+
+  const token = session?.token;
+  useEffect(() => {
+    if (!token) return;
+    let active = true;
+    const refresh = () => {
+      void api<User>('/me', { token }).then((user) => {
+        if (!active) return;
+        setSession((current) => {
+          if (current?.token !== token ||
+            (current.user.status === user.status && current.user.firstName === user.firstName && current.user.lastName === user.lastName)) return current;
+          const next = { token, user };
+          void writeSession(next).catch(() => {});
+          return next;
+        });
+      }).catch((error: unknown) => {
+        if (active && error instanceof ApiError && error.status === 401) {
+          setSession((current) => current?.token === token ? null : current);
+          void writeSession(null).catch(() => {});
+        }
+      });
+    };
+    const timer = setInterval(refresh, 6_000);
+    return () => { active = false; clearInterval(timer); };
+  }, [token]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web') return;
+    document.documentElement.lang = locale;
+    const closeWithEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setLocaleMenu(false);
+    };
+    document.addEventListener('keydown', closeWithEscape);
+    return () => document.removeEventListener('keydown', closeWithEscape);
+  }, [locale]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    const listener = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (localeMenu) { setLocaleMenu(false); return true; }
+      if (route.name === 'professional' || route.name === 'project') { setRoute(route.previous); return true; }
+      if (route.name !== 'home' && route.name !== 'welcome') { setRoute({ name: 'home' }); return true; }
+      return false;
+    });
+    return () => listener.remove();
+  }, [localeMenu, route]);
+
+  useEffect(() => {
+    const subscription = Linking.addEventListener('url', ({ url }) => {
+      if (url.includes('account-deletion')) setRoute({ name: 'account', deletion: true });
+    });
+    return () => subscription.remove();
+  }, []);
+
+  const navigate = (tab: Tab) => {
+    setLocaleMenu(false);
+    returnAfterLogin.current = null;
+    if (tab === 'account') setRoute({ name: 'account' });
+    else if (tab === 'chat') setRoute({ name: 'chat' });
+    else setRoute({ name: tab });
+  };
+
+  const requireAccount = () => {
+    returnAfterLogin.current = route;
+    setRoute({ name: 'account', mode: 'login' });
+  };
+
+  const setCurrentSession = (next: Session | null) => {
+    setSession(next);
+    void writeSession(next).catch(() => {});
+    if (next?.user.status === 'approved' && returnAfterLogin.current) {
+      setRoute(returnAfterLogin.current);
+      returnAfterLogin.current = null;
+    }
+  };
+
+  const openProfessional = (id: string) => setRoute({ name: 'professional', id, previous: route });
+  const isAdmin = session?.user.role === 'admin' && session.user.status === 'approved';
+  const openSearch = (next: Filters) => { setFilters(next); setRoute({ name: 'search' }); };
+  const toggleSaved = (id: string) => setSaved((old) => {
+    const next = old.includes(id) ? old.filter((value) => value !== id) : [...old, id];
+    void writePreference('saved', next).catch(() => {});
+    return next;
+  });
+
+  const selectLocale = (id: Locale) => {
+    setLocale(id);
+    setLocaleMenu(false);
+    void writePreference('locale', id).catch(() => {});
+  };
+
+  const welcomeStart = () => {
+    void writePreference('welcomed', true).catch(() => {});
+    setRoute({ name: 'home' });
+  };
+
+  const logout = () => {
+    if (session?.token) void api('/auth/logout', { method: 'POST', token: session.token }).catch(() => {});
+    setCurrentSession(null);
+    navigate('home');
+  };
+
+  const shared = { catalog: localizedCatalog, t, locale };
+  const languageLabel = t('language');
+  const selected = activeTab(route);
+  const showNav = route.name !== 'welcome';
+
+  return (
+    <LiveProvider session={session}>
+      <RulesProvider t={t}>
+        <SafeAreaView style={styles.root} edges={['top', 'bottom', 'left', 'right']}>
+          <View style={styles.header}>
+            <View style={[styles.headerContent, compact && styles.headerCompact]}>
+              <Brand onPress={() => navigate('home')} />
+              {!compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact={false} />}
+              <View style={styles.headerActions}>
+                {demo && !compact && <View style={styles.demo}><View style={styles.demoDot} /><Text style={styles.demoText}>{t('preview')}</Text></View>}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={languageLabel}
+                  accessibilityState={{ expanded: localeMenu }}
+                  onPress={() => setLocaleMenu((open) => !open)}
+                  style={({ pressed }) => [styles.languageButton, (localeMenu || pressed) && styles.pressed]}
+                >
+                  <Globe2 size={19} color={colors.ink} />
+                  {!compact && <Text style={styles.localeTag}>{locale === 'zh-Hans' ? '中文' : locale.toUpperCase()}</Text>}
+                </Pressable>
+                {!compact && showNav && (
+                  <Pressable accessibilityRole="button" onPress={() => navigate('account')} style={session ? styles.languageButton : styles.loginButton}>
+                    <UserRound size={16} color={session ? colors.primary : 'white'} />
+                    <Text style={session ? styles.sessionText : styles.loginText}>{session ? t('nav.account') : t('login')}</Text>
+                  </Pressable>
+                )}
+                {localeMenu && (
+                  <View style={styles.localeMenu}>
+                    {languages.map(({ id, name }) => (
+                      <Pressable
+                        key={id}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: id === locale }}
+                        onPress={() => selectLocale(id)}
+                        style={({ pressed }) => [styles.localeOption, (id === locale || pressed) && styles.pressed]}
+                      >
+                        <Text style={[styles.localeName, id === locale && styles.localeCurrent]}>{name}</Text>
+                        {id === locale && <Check size={16} color={colors.primary} />}
+                      </Pressable>
+                    ))}
+                  </View>
+                )}
+              </View>
+            </View>
+          </View>
+
+          <View style={styles.main}>
+            {route.name === 'welcome' && hasLoaded && <Welcome t={t} onStart={welcomeStart} onLogin={requireAccount} />}
+            {(route.name === 'home' || route.name === 'search' || route.name === 'saved') && (
+              <Discover {...shared} filters={filters} onFilters={setFilters} onSearch={openSearch} onProfessional={openProfessional} mode={route.name}
+                onHome={() => navigate('home')} saved={saved} onSave={toggleSaved}
+                onProfessionalSignup={() => setRoute({ name: 'account', mode: 'register', role: 'professional' })}
+              />
+            )}
+            {route.name === 'professional' && (
+              <ProfessionalScreen key={route.id} {...shared} id={route.id} session={session}
+                onBack={() => setRoute(route.previous)} onProject={(id) => setRoute({ name: 'project', id, previous: route })}
+                onRequireAccount={requireAccount} onChat={(conversationId) => setRoute({ name: 'chat', conversationId })}
+              />
+            )}
+            {route.name === 'project' && (
+              <ProjectScreen key={route.id} {...shared} id={route.id} session={session} onBack={() => setRoute(route.previous)} onRequireAccount={requireAccount} />
+            )}
+            {route.name === 'chat' && (
+              <ChatScreen {...shared} session={session} onRequireAccount={requireAccount} conversationId={route.conversationId} />
+            )}
+            {route.name === 'account' && route.deletion && (
+              <View style={styles.deletionIntro}>
+                <Text accessibilityRole="header" style={styles.deletionTitle}>{t('accountDeletionTitle')}</Text>
+                <Text style={styles.deletionText}>{t('accountDeletionBody')}</Text>
+              </View>
+            )}
+            {route.name === 'account' && (
+              isAdmin && session && !route.deletion ? <Admin session={session} t={t} locale={locale} onLogout={logout} onProfile={openProfessional} />
+                : <AccountScreen key={route.mode + ':' + route.role} {...shared} session={session} onSession={setCurrentSession} initialMode={route.mode} initialRole={route.role} manualUpgradesEnabled={demo} />
+            )}
+            {route.name === 'account' && !isAdmin && legalPages.length > 0 && (
+              <View style={styles.legal}>
+                {legalPages.map(({ label, url }) => (
+                  <Pressable key={label} accessibilityRole="link" onPress={() => void Linking.openURL(url).catch(() => {})}>
+                    <Text style={styles.legalLink}>{t(label)}</Text>
+                  </Pressable>
+                ))}
+              </View>
+            )}
+            {localeMenu && <Pressable accessibilityElementsHidden importantForAccessibility="no" accessible={false} onPress={() => setLocaleMenu(false)} style={styles.scrim} />}
+          </View>
+          {compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact />}
+        </SafeAreaView>
+      </RulesProvider>
+    </LiveProvider>
+  );
+}
+
+export default function App() {
+  return (
+    <SafeAreaProvider>
+      <StatusBar style="dark" />
+      <Shell />
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: colors.surface },
+  header: { position: 'relative', zIndex: 20, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.line },
+  headerContent: { width: '100%', maxWidth: contentWidth + 48, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 69, paddingHorizontal: 24, gap: 12 },
+  headerCompact: { minHeight: 58, paddingHorizontal: 16 },
+  brand: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 6 },
+  brandIcon: { width: 35, height: 35, backgroundColor: colors.primary, alignItems: 'center', justifyContent: 'center', borderRadius: 10 },
+  brandWord: { color: colors.ink, fontSize: 24, fontWeight: '800', letterSpacing: -1 },
+  brandAccent: { color: colors.primary },
+  desktopTabs: { flexDirection: 'row', gap: 3, alignItems: 'center' },
+  desktopTab: { minHeight: 39, borderRadius: 8, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 6 },
+  desktopActive: { backgroundColor: colors.blueTint },
+  desktopTabText: { fontSize: 13, color: colors.muted, fontWeight: '600' },
+  mobileTabs: { flexDirection: 'row', minHeight: 56, borderTopWidth: 1, borderTopColor: colors.line, backgroundColor: 'white', paddingHorizontal: 6 },
+  mobileTab: { flex: 1, minWidth: 0, alignItems: 'center', justifyContent: 'center', gap: 3, paddingVertical: 6, paddingHorizontal: 2 },
+  mobileActive: { backgroundColor: '#F4F6FE' },
+  mobileTabText: { fontSize: 10, color: colors.muted, fontWeight: '600' },
+  tabTextActive: { fontWeight: '800', color: colors.primary },
+  headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8, position: 'relative', zIndex: 24 },
+  demo: { flexDirection: 'row', alignItems: 'center', gap: 5, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 20, backgroundColor: '#F1F4FA' },
+  demoDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: '#7E8CA7' },
+  demoText: { color: colors.muted, fontSize: 11, fontWeight: '700' },
+  languageButton: { flexDirection: 'row', minHeight: 40, justifyContent: 'center', alignItems: 'center', gap: 6, borderColor: colors.line, borderWidth: 1, paddingHorizontal: 9, borderRadius: 8 },
+  localeTag: { color: colors.ink, fontSize: 12, fontWeight: '700' },
+  loginButton: { flexDirection: 'row', minHeight: 40, justifyContent: 'center', alignItems: 'center', gap: 6, paddingHorizontal: 12, backgroundColor: colors.primary, borderRadius: 8 },
+  loginText: { color: 'white', fontSize: 13, fontWeight: '800' },
+  sessionText: { color: colors.primary, fontSize: 13, fontWeight: '800' },
+  localeMenu: { backgroundColor: 'white', position: 'absolute', right: 0, top: 48, zIndex: 26, width: 185, borderRadius: 10, borderWidth: 1, borderColor: colors.line, shadowColor: colors.navy, shadowOpacity: 0.15, shadowRadius: 13, shadowOffset: { width: 0, height: 5 }, elevation: 10, padding: 4 },
+  localeOption: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', minHeight: 40, borderRadius: 6, paddingHorizontal: 9, gap: 5 },
+  localeName: { flexShrink: 1, color: colors.ink, fontSize: 13, fontWeight: '600' },
+  localeCurrent: { color: colors.primary, fontWeight: '800' },
+  pressed: { backgroundColor: colors.blueTint },
+  main: { flex: 1, backgroundColor: colors.canvas },
+  scrim: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 20 },
+  legal: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 14, padding: 12, backgroundColor: colors.canvas },
+  legalLink: { color: colors.primary, fontSize: 12, fontWeight: '700' },
+  deletionIntro: { width: '100%', maxWidth: 600, alignSelf: 'center', paddingHorizontal: 20, paddingVertical: 14 },
+  deletionTitle: { color: colors.ink, fontWeight: '800', fontSize: 21 },
+  deletionText: { color: colors.muted, marginTop: 4, lineHeight: 21 },
+  welcome: { flex: 1, backgroundColor: colors.navy, justifyContent: 'flex-end' },
+  welcomeContent: { padding: 24, paddingBottom: 30, alignSelf: 'center', width: '100%', maxWidth: 500 },
+  welcomeTitle: { fontSize: 39, lineHeight: 42, letterSpacing: -1.2, color: 'white', fontWeight: '800' },
+  welcomeAccent: { color: '#A1B6FF' },
+  welcomeCopy: { marginTop: 12, color: '#DFE7F7', fontSize: 15, lineHeight: 22 },
+  welcomeAction: { marginTop: 21, minHeight: 48, backgroundColor: colors.primary, borderRadius: 11, flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 8 },
+  welcomeSignIn: { minHeight: 47, justifyContent: 'center', alignItems: 'center' },
+});

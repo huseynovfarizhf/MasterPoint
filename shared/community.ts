@@ -1,0 +1,16 @@
+export const communityRulesVersion = '1';
+export const communityRulesHeader = 'x-ustatap-community-rules';
+
+export function isCommunitySubmission(method: string, path: string): boolean {
+  if (method === 'POST') {
+    return path === '/me/projects'
+      || /^\/projects\/[a-zA-Z0-9_-]+\/reviews$/.test(path)
+      || /^\/chat\/[a-zA-Z0-9_-]+$/.test(path);
+  }
+
+  if (method === 'PUT') {
+    return path === '/me/professional' || /^\/me\/projects\/[a-zA-Z0-9_-]+$/.test(path);
+  }
+
+  return false;
+}
