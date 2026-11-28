@@ -12,6 +12,8 @@ import { ApiError, api, imageUri, type Catalog, type Project, type Session, type
 import type { Locale } from './i18n';
 import { useLiveRevision } from './live';
 import { PhoneInput, phoneCountryName } from './PhoneInput';
+import { ProfilePhoto } from './ProfilePhoto';
+import { saveLatestAvailability } from './availabilityAutosave';
 import { parseSelectedPhone, readPhone } from './phone';
 import { colors, type T } from './theme';
 
@@ -19,8 +21,9 @@ export { ChatScreen } from './AccountChat';
 
 type Role = 'customer' | 'professional';
 type Method = 'email' | 'phone';
-type Availability = 'online' | 'away' | 'busy';
-type Visibility = 'online' | 'offline';
+type Availability = 'online' | 'away' | 'busy' | 'offline';
+type Visibility = 'online' | 'away' | 'offline';
+type SavedVisibility = Pick<User, 'visibility' | 'effectiveAvailability' | 'online' | 'activityAt' | 'idleExpiresAt'>;
 type AuthMode = 'login' | 'register' | 'verify' | 'recover' | 'reset';
 
 type EditorProfile = {
@@ -34,7 +37,7 @@ type EditorProfile = {
   experience?: number | null;
   availability: Availability;
   online?: boolean;
-  effectiveAvailability?: Availability | 'offline';
+  effectiveAvailability?: Availability;
 };
 
 type Package = { id: string; extraSlots: number; price?: number | null; active?: boolean };
@@ -54,6 +57,7 @@ type VerificationChallenge = { verificationRequired: true; demoCode?: string };
 type AccountScreenProps = {
   session: Session | null;
   onSession: (session: Session | null) => void;
+  onVisibilitySaved?: (token: string, changed: SavedVisibility) => void;
   catalog: Catalog;
   t: T;
   locale: Locale;
@@ -65,17 +69,18 @@ type AccountScreenProps = {
 const emptyProfile: EditorProfile = {
   cityId: '', localityId: '', categoryId: '', bio: '', price: null, availability: 'online',
 };
-const availabilityOptions: Availability[] = ['online', 'away', 'busy'];
+const availabilityOptions = ['online', 'offline', 'away', 'busy'] as const;
+const visibilityOptions = ['online', 'offline', 'away'] as const;
 const nameOf = (user: User) => `${user.firstName} ${user.lastName}`.trim();
 
 export function AccountScreen({
-  session, onSession, catalog, t, locale, initialMode, initialRole, manualUpgradesEnabled,
+  session, onSession, onVisibilitySaved, catalog, t, locale, initialMode, initialRole, manualUpgradesEnabled,
 }: AccountScreenProps) {
   return (
     <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={styles.page}>
       {session ? (
         <SignedInAccount
-          key={session.user.id} session={session} onSession={onSession}
+          key={session.user.id} session={session} onSession={onSession} onVisibilitySaved={onVisibilitySaved}
           catalog={catalog} t={t} locale={locale}
           manualUpgradesEnabled={manualUpgradesEnabled}
         />
@@ -304,9 +309,10 @@ function AuthForm({ t, locale, onSession, initialMode, initialRole }: Pick<Accou
   );
 }
 
-function SignedInAccount({ session, onSession, catalog, t, locale, manualUpgradesEnabled }: Omit<AccountScreenProps,
+function SignedInAccount({ session, onSession, onVisibilitySaved, catalog, t, locale, manualUpgradesEnabled }: Omit<AccountScreenProps,
   'initialMode' | 'initialRole' | 'session'> & { session: Session }) {
   const { user, token } = session;
+  const [avatar, setAvatar] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -356,7 +362,11 @@ function SignedInAccount({ session, onSession, catalog, t, locale, manualUpgrade
         <Text accessibilityRole="header" style={styles.heading}>{t('account.title')}</Text>
       </View>
       <View style={[styles.card, styles.member]}>
-        <View style={styles.avatar}><Text style={styles.avatarText}>{user.firstName[0]}{user.lastName[0]}</Text></View>
+        {approved && avatar ? (
+          <Image source={{ uri: imageUri(avatar) }} style={styles.avatar} />
+        ) : (
+          <View style={styles.avatar}><Text style={styles.avatarText}>{user.firstName[0]}{user.lastName[0]}</Text></View>
+        )}
         <View style={styles.grow}>
           <Text style={styles.sectionTitle}>{nameOf(user)}</Text>
           <Text style={styles.muted}>
@@ -380,11 +390,14 @@ function SignedInAccount({ session, onSession, catalog, t, locale, manualUpgrade
           <Action label={t('account.tryAgain')} onPress={refresh} busy={busy} variant="secondary" />
         </View>
       ) : null}
+      {approved && (user.role === 'customer' || user.role === 'professional') && (
+        <ProfilePhoto key={token} session={session} t={t} onAvatarChange={setAvatar} />
+      )}
       {approved && user.role === 'professional'
         ? <ProfessionalTools token={token} catalog={catalog} t={t} locale={locale}
           manualUpgrades={!!manualUpgradesEnabled && (Platform.OS === 'web' || __DEV__)} />
         : null}
-      {approved && user.role === 'customer' ? <CustomerVisibility session={session} onSession={onSession} t={t} /> : null}
+      {approved && user.role === 'customer' ? <CustomerVisibility session={session} onSaved={onVisibilitySaved} t={t} /> : null}
       <View style={[styles.card, styles.stack]}>
         <Text style={styles.sectionTitle}>{t('account.accountDetails')}</Text>
         {user.identifier ? <Text selectable style={styles.muted}>{user.identifier}</Text> : null}
@@ -422,31 +435,63 @@ function LiveConnection({ online, t }: { online?: boolean; t: T }) {
   );
 }
 
-function CustomerVisibility({ session, onSession, t }: {
-  session: Session; onSession: (session: Session | null) => void; t: T;
-}) {
-  const visibility = session.user.visibility ?? 'online';
-  const [draft, setDraft] = useState<Visibility | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
+type SaveStatus<Value> =
+  | { phase: 'saving' | 'saved'; value: Value }
+  | { phase: 'failed'; value: Value; error: string };
 
-  async function save() {
-    if (!draft || draft === visibility || busy) return;
-    setBusy(true);
-    setNotice('');
-    try {
-      const next = await api<{ visibility: Visibility; activityAt: number; idleExpiresAt: number }>('/me/presence', {
-        method: 'PATCH', body: { visibility: draft }, token: session.token,
-      });
-      onSession({ ...session, user: { ...session.user, ...next } });
-      setDraft(null);
-      setNotice('account.availabilitySaved');
-    } catch (error) {
-      setNotice(accountError(error));
-    } finally {
-      setBusy(false);
-    }
+function useAvailabilityAutosave<Value extends string, Result>({
+  storageKey, current, write, onSaved,
+}: { storageKey: string; current: Value; write: (value: Value) => Promise<Result>; onSaved: (result: Result) => void }) {
+  const [status, setStatus] = useState<SaveStatus<Value>>();
+  const latest = useRef(0);
+  useEffect(() => () => { latest.current += 1; }, [storageKey]);
+  const selection = status && status.phase !== 'saved' ? status.value : current;
+
+  function select(value: Value) {
+    if (value === selection && status?.phase !== 'failed') return;
+    const request = ++latest.current;
+    setStatus({ phase: 'saving', value });
+    void saveLatestAvailability(storageKey, () => write(value)).then((result) => {
+      if (request !== latest.current) return;
+      if (result !== undefined) onSaved(result);
+      setStatus(result === undefined ? undefined : { phase: 'saved', value });
+    }).catch((error: unknown) => {
+      if (request === latest.current) setStatus({ phase: 'failed', value, error: accountError(error) });
+    });
   }
+
+  return { selection, status, select };
+}
+
+function AvailabilityFeedback<Value extends string>({ status, onRetry, t }: {
+  status?: SaveStatus<Value>; onRetry: (value: Value) => void; t: T;
+}) {
+  if (!status) return null;
+  if (status.phase === 'failed') {
+    return (
+      <>
+        <Notice text={t(status.error)} />
+        <View style={styles.actions}>
+          <Action label={t('account.retry')} variant="secondary" onPress={() => onRetry(status.value)} />
+        </View>
+      </>
+    );
+  }
+  return <Notice text={t(status.phase === 'saving' ? 'account.saving' : 'account.availabilitySaved')}
+    kind={status.phase === 'saving' ? 'info' : 'success'} />;
+}
+
+function CustomerVisibility({ session, onSaved, t }: {
+  session: Session; onSaved?: (token: string, result: SavedVisibility) => void; t: T;
+}) {
+  const { selection, status, select } = useAvailabilityAutosave<Visibility, SavedVisibility>({
+    storageKey: 'customer:' + session.token,
+    current: session.user.visibility ?? 'online',
+    write: (visibility) => api('/me/presence', {
+      method: 'PATCH', body: { visibility }, token: session.token,
+    }),
+    onSaved: (result) => onSaved?.(session.token, result),
+  });
 
   return (
     <View style={[styles.card, styles.stack]}>
@@ -458,14 +503,10 @@ function CustomerVisibility({ session, onSession, t }: {
         </View>
       </View>
       <Text style={styles.muted}>{t('account.onlineStatusIntro')}</Text>
-      <Segments values={['online', 'offline']} selected={draft ?? visibility} disabled={busy}
-        labels={[t('account.showOnline'), t('account.showOffline')]} dots={[colors.green, colors.muted]}
-        onChange={(value) => { setDraft(value); setNotice(''); }} />
-      <Notice text={notice ? t(notice) : ''} kind={notice === 'account.availabilitySaved' ? 'success' : 'error'} />
-      <View style={styles.actions}>
-        <Action label={t('account.save')} onPress={save} busy={busy}
-          disabled={!draft || draft === visibility} icon={<Check size={18} color="#fff" />} />
-      </View>
+      <Segments values={visibilityOptions} selected={selection}
+        labels={[t('account.showOnline'), t('account.showOffline'), t('status.away')]}
+        dots={[colors.green, colors.muted, colors.amber]} onChange={select} />
+      <AvailabilityFeedback status={status} onRetry={select} t={t} />
     </View>
   );
 }
@@ -545,27 +586,14 @@ function ProfessionalTools({ token, catalog, t, locale, manualUpgrades }: {
 function ProfessionalAvailability({ profile, token, t, onSaved }: {
   profile: EditorProfile; token: string; t: T; onSaved: (dashboard: Dashboard) => void;
 }) {
-  const [draft, setDraft] = useState<Availability | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState('');
-
-  async function save() {
-    if (!draft || draft === profile.availability || busy) return;
-    setBusy(true);
-    setNotice('');
-    try {
-      const result = await api<Dashboard>('/me/professional/availability', {
-        method: 'PATCH', token, body: { availability: draft },
-      });
-      onSaved(result);
-      setDraft(null);
-      setNotice('account.availabilitySaved');
-    } catch (error) {
-      setNotice(accountError(error));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const { selection, status, select } = useAvailabilityAutosave<Availability, Dashboard>({
+    storageKey: 'professional:' + token,
+    current: profile.availability,
+    write: (availability) => api('/me/professional/availability', {
+      method: 'PATCH', token, body: { availability },
+    }),
+    onSaved,
+  });
 
   return (
     <View style={[styles.card, styles.stack]}>
@@ -577,15 +605,10 @@ function ProfessionalAvailability({ profile, token, t, onSaved }: {
         </View>
       </View>
       <Text style={styles.muted}>{t('account.availabilityIntro')}</Text>
-      <Segments values={availabilityOptions} selected={draft ?? profile.availability} disabled={busy}
-        labels={availabilityOptions.map((value) => t(`account.${value}`))}
-        dots={[colors.green, colors.amber, colors.red]}
-        onChange={(value) => { setDraft(value); setNotice(''); }} />
-      <Notice text={notice ? t(notice) : ''} kind={notice === 'account.availabilitySaved' ? 'success' : 'error'} />
-      <View style={styles.actions}>
-        <Action label={t('account.save')} onPress={save} busy={busy}
-          disabled={!draft || draft === profile.availability} icon={<Check size={18} color="#fff" />} />
-      </View>
+      <Segments values={availabilityOptions} selected={selection}
+        labels={[t('account.showOnline'), t('status.offline'), t('status.away'), t('account.busy')]}
+        dots={[colors.green, colors.muted, colors.amber, colors.red]} onChange={select} />
+      <AvailabilityFeedback status={status} onRetry={select} t={t} />
     </View>
   );
 }

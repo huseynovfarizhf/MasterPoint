@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
 import { parsePhoneNumberWithError } from 'libphonenumber-js/max';
-import { createActivity } from './activity.mjs';
+import { createActivity, customerVisibilityStates } from './activity.mjs';
 import { seedDemo, transaction } from './db.mjs';
 import { staffIdentity } from './staff.mjs';
 import { isMobileType } from '../shared/phonePolicy.ts';
@@ -325,7 +325,7 @@ export async function setupAuth(db, activityOptions) {
         const { visibility } = await ctx.readJson();
         const current = requireSession(ctx).user;
         if (current.role !== 'customer' || current.status !== 'approved' || !current.verified) ctx.fail(403, 'forbidden');
-        if (!['online', 'offline'].includes(visibility)) ctx.fail(400, 'invalid_availability');
+        if (!customerVisibilityStates.includes(visibility)) ctx.fail(400, 'invalid_availability');
         const updated = activity.setCustomerVisibility(ctx.digest, visibility);
         if (!updated) requireSession(ctx);
         ctx.activityChanged?.(user.id);

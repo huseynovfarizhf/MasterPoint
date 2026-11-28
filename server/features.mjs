@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { parsePhoneNumberWithError } from 'libphonenumber-js/max';
-import sharp from 'sharp';
+import { professionalAvailabilityStates } from './activity.mjs';
+import { initAvatars } from './avatars.mjs';
+import { decodeUploadedImage, sendUploadedImage } from './images.mjs';
 import { canStaff, initStaff, recordStaffView, requireStaff, staffRoutes, writeAudit } from './staff.mjs';
 
 const freeSlots = 5;
@@ -9,7 +11,6 @@ const moderationLimit = 250;
 const maxUploadBytes = configuredInteger('USTATAP_IMAGE_BYTES', 3 * 1024 * 1024, 8 * 1024 * 1024);
 const maxImagePixels = configuredInteger('USTATAP_IMAGE_PIXELS', 20_000_000, 40_000_000);
 const maxProjectBody = maxImages * Math.ceil(maxUploadBytes / 3) * 4 + 24 * 1024;
-const availabilityStates = ['online', 'away', 'busy'];
 const currentTime = () => new Date().toISOString();
 
 function configuredInteger(name, fallback, ceiling) {
@@ -118,6 +119,7 @@ export function initFeatures(db) {
     CREATE INDEX IF NOT EXISTS audit_by_target ON audit_log(target_type, target_id, action, created_at DESC);
   `);
   initStaff(db);
+  initAvatars(db);
   const insertPackage = db.prepare('INSERT OR IGNORE INTO packages (id, extra_slots, price) VALUES (?, ?, ?)');
   const updatePrice = db.prepare('UPDATE packages SET price = ? WHERE id = ?');
   insertPackage.run('free', 0, 0);
@@ -241,7 +243,7 @@ function location(ctx, cityInput, localityInput, requireLocalityIfPresent = fals
 }
 
 function availability(ctx, value) {
-  if (!availabilityStates.includes(value)) ctx.fail(400, 'invalid_availability');
+  if (!professionalAvailabilityStates.includes(value)) ctx.fail(400, 'invalid_availability');
   return value;
 }
 
@@ -337,6 +339,7 @@ async function editProfessional(ctx) {
       category_id = excluded.category_id, bio = excluded.bio, price_amount = excluded.price_amount,
       phone = excluded.phone, whatsapp = excluded.whatsapp, experience = excluded.experience, availability = excluded.availability
   `).run(id, user.id, cityId, localityId, categoryId, bio, price, phone, whatsapp, experience, selectedAvailability, currentTime());
+  if (existing?.availability !== selectedAvailability) ctx.noteActivity?.();
   ctx.profileChanged?.(id);
   ctx.send(200, professionalDashboard(ctx));
 }
@@ -353,30 +356,6 @@ function findOwnProject(ctx, id, professionalId) {
   const project = ctx.db.prepare('SELECT * FROM projects WHERE id = ? AND professional_id = ?').get(id, professionalId);
   if (!project) ctx.fail(404, 'not_found');
   return project;
-}
-
-async function decodeUploadedImage(ctx, image) {
-  const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]+={0,2})$/.exec(image);
-  if (!match || match[2].length > Math.ceil(maxUploadBytes / 3) * 4 || match[2].length % 4 !== 0) {
-    ctx.fail(400, 'invalid_image');
-  }
-  const bytes = Buffer.from(match[2], 'base64');
-  if (!bytes.length || bytes.length > maxUploadBytes || bytes.toString('base64') !== match[2]) {
-    ctx.fail(400, 'invalid_image');
-  }
-  try {
-    const pipeline = sharp(bytes, { failOn: 'warning', limitInputPixels: maxImagePixels });
-    const metadata = await pipeline.metadata();
-    if (metadata.format !== match[1] || (metadata.pages ?? 1) > 1) ctx.fail(400, 'invalid_image');
-    return await pipeline.autoOrient().resize({
-      width: 1600,
-      height: 1600,
-      fit: 'inside',
-      withoutEnlargement: true,
-    }).webp({ quality: 82 }).toBuffer();
-  } catch {
-    ctx.fail(400, 'invalid_image');
-  }
 }
 
 const rateWindows = new Map();
@@ -426,7 +405,8 @@ async function saveProject(ctx, existingId) {
       processedImages.push({ url: image });
     } else {
       const id = randomUUID();
-      processedImages.push({ id, url: `/api/media/${id}`, bytes: await decodeUploadedImage(ctx, image) });
+      const bytes = await decodeUploadedImage(ctx, image, { maxBytes: maxUploadBytes, maxPixels: maxImagePixels, size: 1600 });
+      processedImages.push({ id, url: `/api/media/${id}`, bytes });
     }
   }
   const projectId = existingId ?? randomUUID();
@@ -476,14 +456,7 @@ function sendMedia(ctx, id) {
     WHERE m.id = ? AND u.status = 'approved'
   `).get(id);
   if (!media) ctx.fail(404, 'not_found');
-  ctx.response.writeHead(200, {
-    'Content-Type': 'image/webp',
-    'Content-Length': media.bytes.byteLength,
-    'Cache-Control': 'no-store',
-    'X-Content-Type-Options': 'nosniff',
-    'Cross-Origin-Resource-Policy': 'cross-origin',
-  });
-  ctx.response.end(ctx.request.method === 'HEAD' ? undefined : media.bytes);
+  sendUploadedImage(ctx, media.bytes);
 }
 
 function showProject(ctx, id) {
@@ -562,7 +535,7 @@ async function submitReport(ctx) {
     INSERT INTO complaints (id, target_type, target_id, professional_id, submitter_id, reason, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(id, targetType, targetId, target.professional_id, user?.id ?? null, reason, currentTime());
-  ctx.complaintsChanged?.();
+  ctx.complaintsChanged?.('new', id);
   ctx.send(201, { id });
 }
 
@@ -814,6 +787,8 @@ async function deleteAccount(ctx) {
   const deleted = ctx.db.prepare('DELETE FROM users WHERE id = ? AND password_hash = ?').run(user.id, user.password_hash);
   if (!deleted.changes) ctx.fail(409, 'invalid_credentials');
   ctx.revalidateStreams?.();
+  ctx.registrationChanged?.();
+  ctx.complaintsChanged?.();
   if (professional) ctx.profileChanged?.(professional.id);
   for (const reviewed of reviewedProfessionals) ctx.profileChanged?.(reviewed.professional_id);
   ctx.send(200, { ok: true });
@@ -827,9 +802,13 @@ export async function features(ctx) {
   else if (pathname === '/api/me/professional/availability' && method === 'PATCH') {
     ownProfessional(ctx);
     const body = await ctx.readJson();
-    const { id } = ownProfessional(ctx);
-    ctx.db.prepare('UPDATE professionals SET availability = ? WHERE id = ?').run(availability(ctx, body.availability), id);
-    ctx.profileChanged?.(id);
+    const profile = ownProfessional(ctx);
+    const selected = availability(ctx, body.availability);
+    if (profile.availability !== selected) {
+      ctx.db.prepare('UPDATE professionals SET availability = ? WHERE id = ?').run(selected, profile.id);
+      ctx.noteActivity?.();
+      ctx.profileChanged?.(profile.id);
+    }
     ctx.send(200, professionalDashboard(ctx));
   } else if (pathname === '/api/me/projects' && method === 'POST') await saveProject(ctx);
   else if (pathname === '/api/me/packages' && method === 'POST') await requestPackage(ctx);

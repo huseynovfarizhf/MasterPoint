@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ComponentRef } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -30,7 +30,7 @@ import {
 import { api, ApiError, type Session } from './api';
 import { AdminOperators } from './AdminOperators';
 import type { Locale } from './i18n';
-import { useLiveRevision } from './live';
+import { useLatestComplaint, useLiveRevision } from './live';
 import { colors, type T } from './theme';
 
 type Role = 'admin' | 'customer' | 'professional' | 'operator';
@@ -110,8 +110,6 @@ type Dashboard = {
 };
 type Section = 'approvals' | 'users' | 'complaints' | 'payments' | 'reviews' | 'audit' | 'operators';
 type Entity = Exclude<Section, 'approvals' | 'audit' | 'operators'>;
-type Incoming = { approvals: number; complaints: number };
-const noIncoming: Incoming = { approvals: 0, complaints: 0 };
 type Decision = {
   entity: Entity;
   id: string;
@@ -269,17 +267,23 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
   const compact = width < 760;
   const dashboardLayout = width >= 1024;
   const liveRevision = useLiveRevision('admin');
+  const latestComplaint = useLatestComplaint();
+  const previousComplaint = useRef(latestComplaint?.sequence);
   const previousRevision = useRef(liveRevision);
   const request = useRef<AbortController | null>(null);
+  const scroller = useRef<ComponentRef<typeof ScrollView>>(null);
   const seen = useRef<Set<string> | null>(null);
+  const seenComplaints = useRef<Set<string> | null>(null);
   const fullAccess = session.user.role === 'admin';
   const permissions = session.user.permissions ?? [];
   const scope = session.user.role + ':' + permissions.join(',');
+  const canViewRegistrations = fullAccess || permissions.includes('registration.view');
+  const canViewComplaints = fullAccess || permissions.includes('complaints.view');
   const canDecideRegistrations = fullAccess || permissions.includes('registration.decide');
   const canDecideComplaints = fullAccess || permissions.includes('complaints.decide');
   const allowedSections = sections.filter(({ id }) => fullAccess
-    || (id === 'approvals' && permissions.includes('registration.view'))
-    || (id === 'complaints' && permissions.includes('complaints.view')));
+    || (id === 'approvals' && canViewRegistrations)
+    || (id === 'complaints' && canViewComplaints));
   const [data, setData] = useState<Dashboard | null>(null);
   const [selectedSection, setSection] = useState<Section>('approvals');
   const activeSection = allowedSections.find(item => item.id === selectedSection) ?? allowedSections[0];
@@ -295,7 +299,8 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
-  const [incoming, setIncoming] = useState<Incoming>(noIncoming);
+  const [incomingRegistrations, setIncomingRegistrations] = useState(0);
+  const [complaintPopup, setComplaintPopup] = useState<{ openCount: number }>();
 
   const load = useCallback(async (quiet = false) => {
     request.current?.abort();
@@ -310,16 +315,21 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
       if (controller.signal.aborted) return;
       const known = seen.current;
       if (known) {
-        const approvals = next.users.filter(user => user.status === 'pending' && !known.has('user:' + user.id)).length;
-        const complaints = next.complaints.filter(report => report.status === 'open' && !known.has('report:' + report.id)).length;
-        if (approvals || complaints) {
-          setIncoming(current => ({ approvals: current.approvals + approvals, complaints: current.complaints + complaints }));
-        }
+        const approvals = next.users.filter(user => user.status === 'pending' && !known.has(user.id)).length;
+        if (approvals) setIncomingRegistrations(current => current + approvals);
       }
       const knownIds = known ?? new Set<string>();
-      next.users.forEach(user => knownIds.add('user:' + user.id));
-      next.complaints.forEach(report => knownIds.add('report:' + report.id));
+      next.users.forEach(user => knownIds.add(user.id));
       seen.current = knownIds;
+
+      const knownComplaints = seenComplaints.current;
+      if (knownComplaints && next.complaints.some(report => report.status === 'open' && !knownComplaints.has(report.id))) {
+        const openCount = next.counts?.openComplaints ?? next.complaints.filter(report => report.status === 'open').length;
+        setComplaintPopup({ openCount });
+      }
+      const complaintIds = knownComplaints ?? new Set<string>();
+      next.complaints.forEach(report => complaintIds.add(report.id));
+      seenComplaints.current = complaintIds;
       setData(next);
       setLoadFailed(false);
     } catch (error) {
@@ -327,7 +337,8 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
       const refused = error instanceof ApiError && [401, 403].includes(error.status);
       if (refused) {
         setData(null);
-        setIncoming(noIncoming);
+        setIncomingRegistrations(0);
+        setComplaintPopup(undefined);
         setDecision(null);
       }
       if (refused || !quiet || !seen.current) setLoadFailed(true);
@@ -338,9 +349,11 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
 
   useEffect(() => {
     seen.current = null;
+    seenComplaints.current = null;
     setData(null);
     setDecision(null);
-    setIncoming(noIncoming);
+    setIncomingRegistrations(0);
+    setComplaintPopup(undefined);
     void load();
     return () => request.current?.abort();
   }, [load, scope]);
@@ -354,15 +367,31 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     return () => clearTimeout(timer);
   }, [liveRevision, load]);
 
-  const chooseSection = (value: Section) => {
-    if (value === 'approvals' || value === 'complaints') {
-      setIncoming(current => ({ ...current, [value]: 0 }));
+  useEffect(() => {
+    if (!latestComplaint || latestComplaint.sequence === previousComplaint.current) return;
+    previousComplaint.current = latestComplaint.sequence;
+    if (!canViewComplaints) return;
+    if (latestComplaint.complaintId) {
+      const known = seenComplaints.current;
+      if (known?.has(latestComplaint.complaintId)) return;
+      known?.add(latestComplaint.complaintId);
     }
+    setComplaintPopup(latestComplaint);
+  }, [canViewComplaints, latestComplaint]);
+
+  const chooseSection = (value: Section) => {
+    if (value === 'approvals') setIncomingRegistrations(0);
+    if (value === 'complaints') setComplaintPopup(undefined);
     if (value === section) return;
     setSection(value);
     setDecision(null);
     setExpandedUser(null);
     setNotice('');
+  };
+
+  const openQueue = (value: Section) => {
+    chooseSection(value);
+    scroller.current?.scrollTo({ y: 0, animated: false });
   };
 
   const beginDecision = (next: Decision) => {
@@ -674,13 +703,23 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     { id: 'complaints', value: openComplaints, label: 'adminOpenComplaints', Icon: Flag },
     { id: 'payments', value: pendingUpgrades, label: 'adminPendingUpgrades', Icon: CreditCard },
   ] as const).filter(({ id }) => allowedSections.some(item => item.id === id));
-  const incomingAlerts = ([
-    { id: 'approvals', label: 'adminIncomingRegistrations' },
-    { id: 'complaints', label: 'adminIncomingComplaints' },
-  ] as const).filter(({ id }) => incoming[id] > 0 && allowedSections.some(item => item.id === id));
+  const manageOperators = fullAccess && (
+    <Pressable
+      accessibilityRole="button"
+      accessibilityState={{ disabled: saving }}
+      disabled={saving}
+      onPress={() => openQueue('operators')}
+      style={({ pressed }) => [styles.manageOperators, (pressed || saving) && styles.dimmed]}
+    >
+      <Users size={18} color={colors.surface} />
+      <Text style={styles.manageOperatorsText}>{t('adminManageOperators')}</Text>
+    </Pressable>
+  );
 
   return (
+    <View style={styles.root}>
     <ScrollView
+      ref={scroller}
       style={styles.root}
       contentContainerStyle={[styles.page, compact && styles.compactPage]}
       keyboardShouldPersistTaps="handled"
@@ -694,6 +733,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
           <Text style={styles.subtitle}>{t(fullAccess ? 'adminSubtitle' : 'adminOperatorSubtitle')}</Text>
         </View>
         <View style={styles.headingActions}>
+          {!compact && manageOperators}
           <Pressable
             accessibilityLabel={t('adminRefresh')}
             accessibilityRole="button"
@@ -709,6 +749,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
           </Pressable>
         </View>
       </View>
+      {compact && manageOperators}
 
       {data && metrics.length > 0 && (
         <View style={styles.metrics}>
@@ -730,17 +771,13 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         </View>
       )}
 
-      {incomingAlerts.length > 0 && (
+      {canViewRegistrations && incomingRegistrations > 0 && (
         <View style={styles.incoming} accessibilityLiveRegion="polite">
           <Bell size={19} color={colors.primary} />
-          <View style={[styles.flex, styles.incomingLinks]}>
-            {incomingAlerts.map(({ id, label }) => (
-              <Pressable key={id} accessibilityRole="button" onPress={() => chooseSection(id)} style={styles.incomingLink} disabled={saving}>
-                <Text style={styles.inlineLinkText}>{t(label, { count: incoming[id] })}</Text>
-              </Pressable>
-            ))}
-          </View>
-          <Pressable accessibilityRole="button" accessibilityLabel={t('adminDismissNotice')} onPress={() => setIncoming(noIncoming)} style={styles.dismissIncoming}>
+          <Pressable accessibilityRole="button" onPress={() => openQueue('approvals')} style={[styles.flex, styles.incomingLink]} disabled={saving}>
+            <Text style={styles.inlineLinkText}>{t('adminIncomingRegistrations', { count: incomingRegistrations })}</Text>
+          </Pressable>
+          <Pressable accessibilityRole="button" accessibilityLabel={t('adminDismissNotice')} onPress={() => setIncomingRegistrations(0)} style={styles.dismissIncoming}>
             <X size={17} color={colors.primary} />
           </Pressable>
         </View>
@@ -821,6 +858,25 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         </View>
       </View>}
     </ScrollView>
+    {canViewComplaints && complaintPopup && (
+      <View pointerEvents="box-none" style={styles.complaintPopupContainer}>
+        <View style={styles.complaintPopup}>
+          <View style={styles.complaintPopupHeading}>
+            <View style={styles.metricIcon}><Flag size={19} color={colors.primary} /></View>
+            <View style={styles.flex} accessibilityLiveRegion="polite">
+              <Text style={styles.recordTitle}>{t('adminComplaintPopupTitle')}</Text>
+              <Text style={styles.recordMeta}>{t('adminComplaintPopupCount', { count: complaintPopup.openCount })}</Text>
+            </View>
+            <Pressable accessibilityRole="button" accessibilityLabel={t('adminDismissNotice')}
+              onPress={() => setComplaintPopup(undefined)} style={styles.dismissIncoming}>
+              <X size={17} color={colors.primary} />
+            </Pressable>
+          </View>
+          <Button label={t('adminComplaintPopupOpen')} appearance="primary" disabled={saving} onPress={() => openQueue('complaints')} />
+        </View>
+      </View>
+    )}
+    </View>
   );
 }
 
@@ -834,6 +890,8 @@ const styles = StyleSheet.create({
   heading: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', gap: 20 },
   headingCompact: { gap: 10 },
   headingActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  manageOperators: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 44, paddingVertical: 9, paddingHorizontal: 13, borderRadius: 10, backgroundColor: colors.primary },
+  manageOperatorsText: { color: colors.surface, fontSize: 14, fontWeight: '800', flexShrink: 1 },
   titleLine: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   headingIcon: { alignItems: 'center', justifyContent: 'center', width: 42, height: 42, borderRadius: 13, backgroundColor: colors.blueTint },
   title: { flexShrink: 1, color: colors.ink, fontSize: 29, fontWeight: '800' },
@@ -846,9 +904,11 @@ const styles = StyleSheet.create({
   metricValue: { color: colors.ink, fontSize: 22, fontWeight: '800' },
   metricLabel: { color: colors.muted, fontSize: 12, lineHeight: 17 },
   incoming: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, borderRadius: 11, backgroundColor: colors.blueTint },
-  incomingLinks: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 15 },
   incomingLink: { paddingVertical: 8, minHeight: 40, justifyContent: 'center' },
   dismissIncoming: { width: 42, height: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 9 },
+  complaintPopupContainer: { position: 'absolute', top: 12, right: 12, left: 12, zIndex: 12, alignItems: 'flex-end' },
+  complaintPopup: { width: '100%', maxWidth: 350, padding: 12, gap: 10, borderRadius: 14, borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface, shadowColor: colors.navy, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.16, shadowRadius: 12, elevation: 8 },
+  complaintPopupHeading: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   layout: { flexDirection: 'column', gap: 14 },
   layoutWide: { flexDirection: 'row', alignItems: 'flex-start', gap: 20 },
   sidebar: { width: 222, padding: 9, gap: 4, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line },

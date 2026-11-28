@@ -6,12 +6,14 @@ import { eventStreamParser } from './eventStream';
 
 type Topic = 'public' | 'chat' | 'admin' | 'session';
 type IncomingMessage = { conversationId: string; sequence: number };
+type IncomingComplaint = { complaintId?: string; openCount: number; sequence: number };
 type LiveState = {
   public: number;
   chat: number;
   admin: number;
   session: number;
   incomingMessage?: IncomingMessage;
+  incomingComplaint?: IncomingComplaint;
   unreadTotal?: number;
   unreadSequence?: number;
   chatToken?: string;
@@ -21,6 +23,7 @@ const initialLive: LiveState = { public: 0, chat: 0, admin: 0, session: 0 };
 const Revision = createContext(initialLive);
 
 export const useLiveRevision = (topic: Topic = 'public') => useContext(Revision)[topic];
+export const useLatestComplaint = () => useContext(Revision).incomingComplaint;
 
 export function LiveProvider({ children, value }: PropsWithChildren<{ value: LiveState }>) {
   return <Revision.Provider value={value}>{children}</Revision.Provider>;
@@ -103,6 +106,14 @@ export function useLiveConnection(session: Session | null, onSessionInvalid: (to
             setLive((old) => ({ ...old, public: old.public + 1 }));
           } else if (name === 'registrations' || name === 'admin') {
             setLive((old) => ({ ...old, admin: old.admin + 1 }));
+          } else if (name === 'complaints') {
+            const incoming = data.reason === 'new' && typeof data.openCount === 'number' && Number.isSafeInteger(data.openCount)
+              ? { sequence: ++nextSequence.current, openCount: data.openCount,
+                  complaintId: typeof data.complaintId === 'string' ? data.complaintId : undefined }
+              : undefined;
+            setLive((old) => ({
+              ...old, admin: old.admin + 1, incomingComplaint: incoming ?? old.incomingComplaint,
+            }));
           } else if (name === 'session') {
             if ((data.reason === 'expired' || data.code === 'session_expired') && token) onSessionInvalid(token, 'session_expired');
             else if (data.reason === 'revoked' && token) onSessionInvalid(token);

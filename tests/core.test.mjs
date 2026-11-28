@@ -71,7 +71,7 @@ async function eventStream(token) {
   let buffered = '';
   return {
     close: () => controller.abort(),
-    async receive(name) {
+    async receive(name, onOther = () => {}) {
       while (true) {
         const split = buffered.indexOf('\n\n');
         if (split !== -1) {
@@ -79,6 +79,7 @@ async function eventStream(token) {
           buffered = buffered.slice(split + 2);
           const parts = frame.split('\n');
           if (parts[0] === 'event: ' + name) return JSON.parse(parts[1].slice(6));
+          if (parts[0].startsWith('event: ')) onOther(parts[0].slice(7));
         } else {
           const chunk = await reader.read();
           if (chunk.done) throw new Error('Event stream ended before ' + name);
@@ -231,4 +232,61 @@ test('community terms acceptance is required before public contributions', async
     method: 'POST', body: review, status: 201,
   });
   assert.ok(accepted.review?.id ?? accepted.id);
+});
+
+test('both complaint entry points notify only staff with complaint access', async () => {
+  const admin = await login('admin@ustatap.test');
+  const addOperator = async (email, permissions) => {
+    await api('/admin/operators', {
+      method: 'POST', token: admin.token, status: 201,
+      body: { firstName: 'Queue', lastName: 'Operator', email, password: demoPassword, permissions },
+    });
+    return login(email);
+  };
+
+  const complaintOperator = await addOperator('complaints-sse@example.test', ['complaints.view']);
+  const registrationOperator = await addOperator('registration-sse@example.test', ['registration.view']);
+  const dashboard = await api('/admin/dashboard', { token: admin.token });
+  const previousCount = dashboard.counts.openComplaints;
+  const feeds = await Promise.all([admin, complaintOperator, registrationOperator].map(({ token }) => eventStream(token)));
+  const [adminEvents, complaintEvents, registrationEvents] = feeds;
+  try {
+    await Promise.all(feeds.map(feed => feed.receive('ready')));
+    const report = await api('/reports', {
+      method: 'POST', status: 201,
+      body: { targetType: 'professional', targetId: 'usta-aysel', reason: 'Please review the public profile in this test.' },
+    });
+    const count = { reason: 'new', openCount: previousCount + 1, complaintId: report.id };
+    assert.deepEqual(await adminEvents.receive('complaints'), count);
+    assert.deepEqual(await complaintEvents.receive('complaints'), count);
+
+    const customer = await login('customer@ustatap.test');
+    const { id: chatId } = await api('/chat', {
+      token: customer.token, method: 'POST', body: { professionalId: 'usta-aysel' },
+    });
+    const chatReport = await api('/chat/' + chatId + '/report', {
+      token: customer.token, method: 'POST', body: { reason: 'Please review this test conversation.' }, status: 201,
+    });
+    const addedChat = { reason: 'new', openCount: previousCount + 2, complaintId: chatReport.id };
+    assert.deepEqual(await adminEvents.receive('complaints'), addedChat);
+    assert.deepEqual(await complaintEvents.receive('complaints'), addedChat);
+
+    await api('/admin/complaints/' + report.id, {
+      token: admin.token, method: 'PATCH', body: { status: 'resolved', reason: 'This is a closed test report.' },
+    });
+    assert.deepEqual(await adminEvents.receive('complaints'), { reason: 'changed', openCount: previousCount + 1 });
+
+    const applicant = 'registration-barrier@example.test';
+    const registration = await api('/auth/register', { method: 'POST', status: 201,
+      body: { role: 'customer', firstName: 'Test', lastName: 'Applicant', identifier: applicant, method: 'email', password: demoPassword },
+    });
+    await api('/auth/verify', { method: 'POST', body: { identifier: applicant, code: registration.demoCode } });
+    const eventsBeforeRegistration = [];
+    await registrationEvents.receive('registrations', event => eventsBeforeRegistration.push(event));
+    assert.equal(eventsBeforeRegistration.includes('complaints'), false);
+    const restricted = await api('/admin/dashboard', { token: registrationOperator.token });
+    assert.deepEqual(restricted.complaints, []);
+  } finally {
+    feeds.forEach(feed => feed.close());
+  }
 });

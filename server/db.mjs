@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { initFeatures, seedFeatures } from './features.mjs';
-import { initActivity } from './activity.mjs';
+import { initActivity, professionalAvailabilityColumn } from './activity.mjs';
 
 const cities = [
   ['baku', 'Bakı', [['nasimi', 'Nəsimi'], ['yasamal', 'Yasamal'], ['narimanov', 'Nərimanov'], ['khatai', 'Xətai'], ['sabail', 'Səbail'], ['binagadi', 'Binəqədi'], ['sabunchu', 'Sabunçu'], ['surakhani', 'Suraxanı'], ['nizamibaku', 'Nizami'], ['qaradagh', 'Qaradağ'], ['khazar', 'Xəzər'], ['pirallahi', 'Pirallahı']]],
@@ -114,7 +114,7 @@ function coreSchema(db) {
       price_amount REAL CHECK (price_amount >= 0),
       phone TEXT,
       whatsapp TEXT,
-      availability TEXT NOT NULL DEFAULT 'away' CHECK (availability IN ('online', 'away', 'busy')),
+      ${professionalAvailabilityColumn},
       avatar TEXT,
       cover TEXT,
       experience INTEGER CHECK (experience BETWEEN 0 AND 100),

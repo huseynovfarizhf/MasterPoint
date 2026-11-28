@@ -9,7 +9,7 @@ export function isCommunitySubmission(method: string, path: string): boolean {
   }
 
   if (method === 'PUT') {
-    return path === '/me/professional' || /^\/me\/projects\/[a-zA-Z0-9_-]+$/.test(path);
+    return path === '/me/professional' || path === '/me/avatar' || /^\/me\/projects\/[a-zA-Z0-9_-]+$/.test(path);
   }
 
   return false;

@@ -1,6 +1,31 @@
 export const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 export const idleTimeoutMs = 2 * 60 * 60 * 1000;
 export const awayTimeoutMs = 15 * 60 * 1000;
+export const customerVisibilityStates = ['online', 'offline', 'away'];
+export const professionalAvailabilityStates = [...customerVisibilityStates, 'busy'];
+
+const availabilityConstraint = 'manual_availability_states';
+
+function availabilityColumn(column, defaultValue, choices) {
+  const allowed = choices.map(choice => "'" + choice + "'").join(', ');
+  return `${column} TEXT NOT NULL DEFAULT '${defaultValue}' CONSTRAINT ${availabilityConstraint}
+    CHECK (${column} IN (${allowed}))`;
+}
+
+const customerVisibilityColumn = availabilityColumn('customer_visibility', 'online', customerVisibilityStates);
+export const professionalAvailabilityColumn = availabilityColumn('availability', 'away', professionalAvailabilityStates);
+
+function migrateAvailabilityColumn(db, table, column, definition) {
+  const schema = db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?").get(table);
+  if (schema.sql.includes('CONSTRAINT ' + availabilityConstraint)) return;
+  // Replace only the constrained column so foreign keys continue to reference the same table.
+  db.exec(`
+    ALTER TABLE ${table} RENAME COLUMN ${column} TO previous_availability;
+    ALTER TABLE ${table} ADD COLUMN ${definition};
+    UPDATE ${table} SET ${column} = previous_availability;
+    ALTER TABLE ${table} DROP COLUMN previous_availability;
+  `);
+}
 
 export function initActivity(db) {
   const columns = db.prepare('PRAGMA table_info(sessions)').all();
@@ -13,11 +38,13 @@ export function initActivity(db) {
     CREATE TABLE IF NOT EXISTS user_activity (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       last_activity_at INTEGER NOT NULL DEFAULT 0,
-      customer_visibility TEXT NOT NULL DEFAULT 'online' CHECK (customer_visibility IN ('online', 'offline'))
+      ${customerVisibilityColumn}
     ) STRICT;
     INSERT OR IGNORE INTO user_activity (user_id, last_activity_at)
       SELECT user_id, max(last_activity_at) FROM sessions GROUP BY user_id;
   `);
+  migrateAvailabilityColumn(db, 'user_activity', 'customer_visibility', customerVisibilityColumn);
+  migrateAvailabilityColumn(db, 'professionals', 'availability', professionalAvailabilityColumn);
 }
 
 export function createActivity(db, {
@@ -89,7 +116,7 @@ export function createActivity(db, {
     status(userId, connected) {
       if (!connected) return 'offline';
       const { activityAt, visibility } = read(userId);
-      if (visibility === 'offline') return 'offline';
+      if (visibility !== 'online') return visibility;
       return activityAt !== null && clock() - activityAt < awayAfterMs ? 'online' : 'away';
     },
     addSession(digest, userId) {

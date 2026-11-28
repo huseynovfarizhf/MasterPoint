@@ -32,6 +32,7 @@ type Contacts = { phone?: string | null; whatsapp?: string | null }
 type ProjectResponse = { project: Project; reviews: Review[] }
 const availabilityLabels = {
   online: 'profileAvailabilityOnline',
+  offline: 'status.offline',
   away: 'profileAvailabilityAway',
   busy: 'profileAvailabilityBusy',
 } as const

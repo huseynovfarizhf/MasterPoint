@@ -14,9 +14,9 @@ export type User = {
   identifier?: string;
   method?: 'email' | 'phone';
   permissions?: OperatorPermission[];
-  visibility?: 'online' | 'offline';
+  visibility?: 'online' | 'offline' | 'away';
   online?: boolean;
-  effectiveAvailability?: Availability | 'offline';
+  effectiveAvailability?: Availability;
   activityAt?: number;
   idleExpiresAt?: number;
 };
@@ -51,7 +51,7 @@ export type Project = {
   reviews?: Review[];
 };
 
-export type Availability = 'online' | 'away' | 'busy';
+export type Availability = 'online' | 'away' | 'busy' | 'offline';
 export type Professional = {
   id: string;
   firstName: string;
@@ -62,7 +62,7 @@ export type Professional = {
   bio: string;
   price: number | null;
   availability: Availability;
-  effectiveAvailability?: Availability | 'offline';
+  effectiveAvailability?: Availability;
   online: boolean;
   rating: number | null;
   reviewCount: number;

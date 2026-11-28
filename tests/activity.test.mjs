@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { awayTimeoutMs, createActivity, idleTimeoutMs, sessionLifetimeMs } from '../server/activity.mjs';
 import { hashPassword, normalizeIdentifier, setupAuth } from '../server/auth.mjs';
-import { openDatabase } from '../server/db.mjs';
+import { openDatabase, seedDemo } from '../server/db.mjs';
 
 const start = Date.UTC(2026, 0, 1);
 const minute = 60 * 1000;
@@ -105,6 +105,12 @@ test('manual customer visibility survives reconnects and database restart', asyn
     auth = await setupAuth(db, { clock: () => now });
     assert.equal((await route(auth, '/api/me', { token })).visibility, 'offline');
     assert.equal(auth.activity.status(customer.id, true), 'offline');
+    await assert.rejects(select('busy'), { status: 400, code: 'invalid_availability' });
+    assert.equal((await select('away')).visibility, 'away');
+    await route(auth, '/api/activity', { method: 'POST', token });
+    assert.equal(auth.activity.status(customer.id, true), 'away');
+    assert.equal(auth.activity.status(customer.id, false), 'offline');
+    assert.equal((await route(auth, '/api/me', { token })).visibility, 'away');
     assert.equal((await select('online')).visibility, 'online');
     assert.equal(auth.activity.status(customer.id, false), 'offline');
     assert.equal(auth.activity.status(customer.id, true), 'online');
@@ -144,6 +150,58 @@ test('legacy sessions migrate to the original issuance time without changing acc
     assert.equal(activity.lookup(digest).idleExpired, true);
     assert.equal(activity.record(digest), null);
     assert.equal(activity.read(customer.id).activityAt, start);
+  } finally {
+    db.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('availability migration keeps manual states, profiles and dependent rows', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'ustatap-availability-'));
+  const path = join(directory, 'market.sqlite');
+  let db = openDatabase(path);
+  try {
+    seedDemo(db, 'unused-test-hash');
+    db.prepare(`
+      INSERT INTO user_activity (user_id, last_activity_at, customer_visibility)
+      VALUES ('demo-customer', ?, 'offline')
+    `).run(start);
+    db.exec(`
+      INSERT INTO conversations (id, customer_id, professional_id, created_at, updated_at)
+      VALUES ('legacy-chat', 'demo-customer', 'usta-rasim', '2026-01-01', '2026-01-01');
+
+      ALTER TABLE user_activity RENAME COLUMN customer_visibility TO new_visibility;
+      ALTER TABLE user_activity ADD COLUMN customer_visibility TEXT NOT NULL DEFAULT 'online'
+        CHECK (customer_visibility IN ('online', 'offline'));
+      UPDATE user_activity SET customer_visibility = new_visibility;
+      ALTER TABLE user_activity DROP COLUMN new_visibility;
+
+      ALTER TABLE professionals RENAME COLUMN availability TO new_availability;
+      ALTER TABLE professionals ADD COLUMN availability TEXT NOT NULL DEFAULT 'away'
+        CHECK (availability IN ('online', 'away', 'busy'));
+      UPDATE professionals SET availability = new_availability;
+      ALTER TABLE professionals DROP COLUMN new_availability;
+    `);
+    db.close();
+
+    db = openDatabase(path);
+    assert.equal(db.prepare("SELECT availability FROM professionals WHERE id = 'usta-rasim'").get().availability, 'busy');
+    assert.equal(db.prepare("SELECT professional_id FROM conversations WHERE id = 'legacy-chat'").get().professional_id,
+      'usta-rasim');
+    assert.equal(db.prepare("SELECT professional_id FROM projects WHERE id = 'work-rasim'").get().professional_id,
+      'usta-rasim');
+    assert.deepEqual(createActivity(db).read('demo-customer'), { activityAt: start, visibility: 'offline' });
+    db.exec(`
+      UPDATE professionals SET availability = 'offline' WHERE id = 'usta-rasim';
+      UPDATE user_activity SET customer_visibility = 'away' WHERE user_id = 'demo-customer';
+    `);
+    db.close();
+
+    db = openDatabase(path);
+    assert.equal(db.prepare("SELECT availability FROM professionals WHERE id = 'usta-rasim'").get().availability,
+      'offline');
+    assert.equal(createActivity(db).read('demo-customer').visibility, 'away');
+    assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   } finally {
     db.close();
     await rm(directory, { recursive: true, force: true });

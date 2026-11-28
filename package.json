@@ -12,6 +12,7 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web",
+    "demo": "npm run build:web && npm run api",
     "api": "node --env-file-if-exists=.env server/index.mjs",
     "build:web": "expo export --platform web",
     "build:mobile": "expo export --platform android --platform ios --output-dir dist-mobile",

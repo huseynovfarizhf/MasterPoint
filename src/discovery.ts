@@ -9,6 +9,7 @@ export const availabilityColors: Record<Availability, { ink: string; background:
   online: { ink: '#197046', background: '#E8F8ED', dot: '#28A765' },
   away: { ink: '#875810', background: '#FFF5DB', dot: '#E9A724' },
   busy: { ink: '#AD3445', background: '#FFF0F2', dot: '#DE5C6E' },
+  offline: { ink: '#465571', background: '#EEF1F7', dot: '#8190AB' },
 };
 
 export function categoryName(id: string, catalog: Catalog, t: T) {

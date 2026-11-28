@@ -3,8 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 import { openDatabase, transaction } from './db.mjs';
 import { createRateLimiter, setupAuth, verifyPassword } from './auth.mjs';
+import { avatarRoutes, professionalAvatar } from './avatars.mjs';
 import { features, getProjects, getReviews } from './features.mjs';
 import { createNotifications } from './notifications.mjs';
+import { canStaff } from './staff.mjs';
 import { serveStatic } from './static.mjs';
 import { communityRulesHeader, communityRulesVersion, isCommunitySubmission } from '../shared/community.ts';
 
@@ -118,8 +120,9 @@ function connected(userId) {
 function selfPresence(userId, manual) {
   const online = connected(userId);
   const availability = manual ?? db.prepare('SELECT availability FROM professionals WHERE user_id = ?').get(userId)?.availability;
-  const state = auth.activity?.status(userId, online) ?? (online ? 'online' : 'offline');
-  return { online, effectiveAvailability: state === 'online' ? availability || 'online' : state };
+  const state = auth.activity.status(userId, online);
+  const effectiveAvailability = availability === 'offline' ? 'offline' : state === 'online' ? availability || 'online' : state;
+  return { online, effectiveAvailability };
 }
 
 function getPublicProfessionalId(userId) {
@@ -154,7 +157,7 @@ function activityChanged(userId) {
 
   const publicId = professionalId ?? previous?.professionalId;
   // Keep the public event limited to discovery data. The updated profile provides the effective state.
-  if (publicId) emitPublic('presence', { professionalId: publicId, online: Boolean(professionalId) });
+  if (publicId) emitPublic('presence', { professionalId: publicId, online: Boolean(professionalId) && effectiveAvailability !== 'offline' });
   else if ((previous?.effectiveAvailability ?? 'offline') === effectiveAvailability) return;
   const audience = new Set([...streams].map(stream => stream.userId).filter(id => id && id !== userId));
   if (!audience.size) return;
@@ -181,7 +184,10 @@ function revalidateStreams() {
     if (!stream.digest) continue;
     const { user, idleExpired } = auth.lookupSession(stream.digest);
     if (user?.status === 'approved' && user.verified) continue;
-    sendEvent(stream, 'session', { reason: idleExpired ? 'expired' : user ? 'changed' : 'revoked' });
+    sendEvent(stream, 'session', {
+      reason: idleExpired ? 'expired' : user ? 'changed' : 'revoked',
+      ...(idleExpired ? { code: 'session_expired' } : {}),
+    });
     streams.delete(stream);
     removeConnection(stream.connectionId);
     stream.response.end();
@@ -259,12 +265,13 @@ db.function('search_fold', { deterministic: true }, value =>
 db.function('service_keywords', { deterministic: true }, id => serviceKeywords.get(id) ?? '');
 
 const profileSelect = `
-  SELECT p.*, u.first_name, u.last_name,
+  SELECT p.*, u.first_name, u.last_name, a.id AS uploaded_avatar_id, a.user_id AS avatar_owner_id,
     (SELECT AVG(r.rating) FROM reviews r JOIN projects w ON w.id = r.project_id
       WHERE w.professional_id = p.id AND r.status = 'published' AND r.rating IS NOT NULL) AS rating,
     (SELECT COUNT(r.rating) FROM reviews r JOIN projects w ON w.id = r.project_id
       WHERE w.professional_id = p.id AND r.status = 'published' AND r.rating IS NOT NULL) AS review_count
   FROM professionals p JOIN users u ON u.id = p.user_id JOIN categories c ON c.id = p.category_id
+  LEFT JOIN user_avatars a ON a.user_id = u.id
 `;
 const publicProfile = "u.status = 'approved' AND u.verified = 1 AND c.active = 1";
 
@@ -282,9 +289,10 @@ function profileDTO(row, { includePrivate = false, detail = false } = {}) {
     price: row.price_amount,
     availability: row.availability,
     ...selfPresence(row.user_id, row.availability),
+    ...(!includePrivate && row.availability === 'offline' ? { online: false } : {}),
     rating: row.rating,
     reviewCount: row.review_count,
-    avatar: row.avatar,
+    avatar: professionalAvatar(row),
     cover: row.cover,
     experience: row.experience,
     projects: detail ? projects.map(project => ({ ...project, reviews: reviews.filter(review => review.projectId === project.id) })) : projects,
@@ -338,6 +346,9 @@ const membership = '(c.customer_id = ? OR p.user_id = ?)';
 const pendingRegistrations = db.prepare(`
   SELECT COUNT(*) AS count FROM users WHERE role IN ('customer', 'professional') AND status = 'pending' AND verified = 1
 `);
+const openComplaints = db.prepare("SELECT COUNT(*) AS count FROM complaints WHERE status = 'open'");
+let previousRegistrationCount = pendingRegistrations.get().count;
+let previousComplaintCount = openComplaints.get().count;
 db.exec('CREATE INDEX IF NOT EXISTS unread_messages_by_conversation ON messages(conversation_id) WHERE read_at IS NULL');
 const unreadCount = db.prepare(`
   SELECT COUNT(*) AS count FROM conversations c JOIN professionals p ON p.id = c.professional_id
@@ -371,7 +382,7 @@ function chatParticipants(row, userId) {
     professionalId: row.professional_id,
     availability,
     ...presence,
-    online: customer ? presence.online : presence.online && presence.effectiveAvailability !== 'offline',
+    online: presence.online && presence.effectiveAvailability !== 'offline',
     updatedAt: row.updated_at,
   };
 }
@@ -401,16 +412,26 @@ function emitChat(row, reason, { senderId, only } = {}) {
   }
 }
 
-function registrationChanged(reason = 'changed') {
-  const pendingCount = pendingRegistrations.get().count;
+function emitStaff(permission, event, payload) {
   for (const stream of streams) {
     if (!stream.digest) continue;
     const user = auth.findSession(stream.digest);
-    if (user?.status !== 'approved' || !user.verified) continue;
-    if (user.role === 'admin' || (user.role === 'operator' && user.permissions?.includes('registration.view'))) {
-      sendEvent(stream, 'registrations', { reason, pendingCount });
-    }
+    if (user?.verified && canStaff(user, permission)) sendEvent(stream, event, payload);
   }
+}
+
+function registrationChanged(reason = 'changed') {
+  const pendingCount = pendingRegistrations.get().count;
+  if (pendingCount === previousRegistrationCount) return;
+  previousRegistrationCount = pendingCount;
+  emitStaff('registration.view', 'registrations', { reason, pendingCount });
+}
+
+function complaintsChanged(reason = 'changed', complaintId) {
+  const openCount = openComplaints.get().count;
+  if (openCount === previousComplaintCount) return;
+  previousComplaintCount = openCount;
+  emitStaff('complaints.view', 'complaints', { reason, openCount, ...(complaintId ? { complaintId } : {}) });
 }
 
 function userChanged(userId) {
@@ -547,6 +568,7 @@ async function chatRoute(ctx, id, action) {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `).run(reportId, messageId ? 'message' : 'conversation', messageId ?? id, row.professional_id, user.id,
       counterpartyId, reason.trim(), new Date().toISOString());
+    complaintsChanged('new', reportId);
     ctx.send(201, { id: reportId });
   } else return false;
   return true;
@@ -621,7 +643,7 @@ async function api(ctx) {
         ctx.send(200, item);
       }
     } else if (chat && await chatRoute(ctx, chat[1], chat[2])) return;
-    else if (await auth.route(ctx) || await features(ctx)) return;
+    else if (await auth.route(ctx) || await avatarRoutes(ctx, requireApproved, rate) || await features(ctx)) return;
     else fail(404, 'not_found');
   }
 }
@@ -642,7 +664,8 @@ const server = createServer({ requestTimeout: 60_000, headersTimeout: 30_000 }, 
       if (idleExpired) fail(401, 'session_expired');
       await api({
         request, response, url, user, digest, db, dataDir, fail, professional, profileChanged, revalidateStreams,
-        selfPresence, activityChanged, registrationChanged, userChanged,
+        selfPresence, activityChanged, registrationChanged, complaintsChanged, userChanged,
+        noteActivity: () => auth.activity.record(digest),
         authenticated: !!user,
         address: request.socket.remoteAddress ?? 'unknown',
         readJson: limit => readJson(request, limit),

@@ -136,7 +136,6 @@ function Shell() {
   const lastMessageNotice = useRef(0);
   const currentToken = useRef(session?.token);
   currentToken.current = session?.token;
-  const returnAfterLogin = useRef<Route | null>(null);
   const t: T = (key, vars) => translate(locale, key, vars);
   const localizedCatalog = {
     ...catalog,
@@ -211,7 +210,6 @@ function Shell() {
     setWebChat({ mode: 'closed', revision: 0 });
     setSessionEnded(code === 'session_expired');
     setRoute({ name: 'account', mode: 'login' });
-    returnAfterLogin.current = null;
   }, []);
 
   const { live, foreground } = useLiveConnection(session, sessionInvalid);
@@ -297,12 +295,10 @@ function Shell() {
 
   const navigate = (tab: Tab) => {
     setLocaleMenu(false);
-    returnAfterLogin.current = null;
     if (tab === 'account') setRoute({ name: 'account' });
     else if (tab === 'chat') {
       if (canChat) openChat();
       else {
-        if (!session) returnAfterLogin.current = { name: 'chat' };
         setRoute({ name: 'account', mode: 'login' });
       }
     }
@@ -310,7 +306,6 @@ function Shell() {
   };
 
   const requireAccount = () => {
-    returnAfterLogin.current = route;
     setRoute({ name: 'account', mode: 'login' });
   };
 
@@ -325,16 +320,17 @@ function Shell() {
       setSessionEnded(false);
     }
     if (!changedAccount || next?.user.status !== 'approved') return;
-    const requested = returnAfterLogin.current;
-    returnAfterLogin.current = null;
-    if (next.user.role === 'professional' || next.user.role === 'admin' || next.user.role === 'operator') {
-      setRoute((current) => current.name === 'account' && current.deletion ? current : { name: 'account' });
-    } else if (requested?.name === 'chat') {
-      if (Platform.OS === 'web') setRoute({ name: 'home' });
-      openChat(requested.conversationId);
-    } else if (requested) {
-      setRoute(requested);
-    }
+    setRoute((current) => {
+      if (current.name === 'account' && current.deletion) return current;
+      return next.user.role === 'customer' ? { name: 'home' } : { name: 'account' };
+    });
+  };
+
+  const onVisibilitySaved = (savedToken: string, changed: Pick<User,
+    'visibility' | 'effectiveAvailability' | 'online' | 'activityAt' | 'idleExpiresAt'>) => {
+    setSession((current) => current?.token === savedToken && current.user.status === 'approved'
+      ? { ...current, user: { ...current.user, ...changed } }
+      : current);
   };
 
   const openProfessional = (id: string) => setRoute({ name: 'professional', id, previous: route });
@@ -446,7 +442,7 @@ function Shell() {
             )}
             {route.name === 'account' && (
               isStaff && session && !route.deletion ? <Admin session={session} t={t} locale={locale} onLogout={logout} onProfile={openProfessional} />
-                : <AccountScreen key={route.mode + ':' + route.role} {...shared} session={session} onSession={setCurrentSession} initialMode={route.mode} initialRole={route.role} manualUpgradesEnabled={demo} />
+                : <AccountScreen key={route.mode + ':' + route.role} {...shared} session={session} onSession={setCurrentSession} onVisibilitySaved={onVisibilitySaved} initialMode={route.mode} initialRole={route.role} manualUpgradesEnabled={demo} />
             )}
             {route.name === 'account' && notifications.available && canChat && (
               <NotificationSettings {...notifications} t={t} />
