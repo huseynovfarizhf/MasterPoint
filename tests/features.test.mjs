@@ -203,7 +203,7 @@ test('operator grants limit each queue, redact private references, and audit acc
   const { call, db } = fixture(t);
   const operatorDraft = { firstName: 'Scoped', lastName: 'Operator', email: 'operator@example.test', password: 'ExamplePassword!Offline' };
   const create = permissions => call('POST', '/admin/operators', 'admin', { ...operatorDraft, permissions });
-  assert.equal((await create(['registration.decide'])).code, 'invalid_permissions');
+  assert.equal((await create(['registration.approve'])).code, 'invalid_permissions');
   assert.equal((await create(['registration.view', 'admin'])).code, 'invalid_permissions');
   assert.equal((await call('POST', '/admin/operators', 'customer', operatorDraft)).status, 403);
   const created = await create(['registration.view']);
@@ -229,12 +229,13 @@ test('operator grants limit each queue, redact private references, and audit acc
   assert.equal((await call('PATCH', `/admin/complaints/${report.body.id}`, id, { status: 'approved', reason: 'Checked' })).status, 403);
   await load();
 
-  await mutate(['registration.view', 'registration.decide']);
+  await mutate(['registration.view', 'registration.approve']);
   assert.equal((await call('PATCH', '/admin/users/pending', id, { status: 'blocked', reason: 'Over scope' })).status, 403);
+  assert.equal((await call('PATCH', '/admin/users/pending', id, { status: 'rejected', reason: 'Over scope' })).status, 403);
   assert.equal((await call('PATCH', '/admin/users/customer', id, { status: 'rejected', reason: 'Over scope' })).status, 403);
   assert.equal((await call('PATCH', '/admin/users/pending', id, { status: 'approved' })).status, 200);
 
-  await mutate(['complaints.view', 'complaints.decide']);
+  await mutate(['complaints.view', 'complaints.block']);
   const complaintsDashboard = await load();
   assert.deepEqual(complaintsDashboard.body.users, []);
   assert.deepEqual(complaintsDashboard.body.counts, { pendingRegistrations: 0, openComplaints: 2, pendingUpgrades: 0 });
@@ -248,14 +249,22 @@ test('operator grants limit each queue, redact private references, and audit acc
   assert.equal((await call('PATCH', '/admin/reviews/missing', id, { status: 'hidden' })).status, 403);
   assert.equal((await call('PATCH', `/admin/complaints/${chatReportId}`, id, {
     status: 'rejected', reason: 'Insufficient information.',
+  })).status, 403);
+  assert.equal((await call('POST', `/admin/complaints/${chatReportId}/block`, id, {
+    reason: 'Confirmed complaint from this conversation.',
   })).status, 200);
+  assert.equal(db.prepare('SELECT status FROM users WHERE id = ?').get('customer').status, 'blocked');
+  assert.equal(db.prepare('SELECT status FROM users WHERE id = ?').get('professional').status, 'approved');
 
   const history = (await call('GET', '/admin/dashboard', 'admin')).body.audit;
   const activities = history.filter(entry => entry.actorId === id);
   assert.deepEqual(activities.map(entry => entry.action).sort(), [
-    'account.approved', 'complaints.view', 'registration.view', 'report.dismissed',
+    'account.approved', 'account.blocked', 'complaints.view', 'registration.view', 'report.blocked',
   ]);
-  assert.equal(activities.find(entry => entry.action === 'report.dismissed').reason, 'Insufficient information.');
+  for (const activity of activities.filter(entry => ['account.blocked', 'report.blocked'].includes(entry.action))) {
+    assert.equal(activity.reason, 'Confirmed complaint from this conversation.');
+    assert.equal(activity.complaintId, chatReportId);
+  }
 
   const digest = 'test-operator-digest';
   db.prepare('INSERT INTO sessions (digest, user_id, expires_at) VALUES (?, ?, ?)').run(digest, id, Date.now() + 60_000);

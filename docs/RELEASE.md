@@ -26,7 +26,7 @@ Keep the authenticated SSE endpoint `/api/events` unbuffered at the HTTPS revers
 
 Foreground message alerts and unread counters work with the live API. Desktop alerts are optional in a supported browser over HTTPS or localhost while the tab remains open. Native background push requires a linked EAS project, Apple APNs and Android FCM credentials, a signed build, and device notification permission. Set `USTATAP_EXPO_PUSH_ENABLED=1` on the API and permit HTTPS access to `exp.host`. If the Expo project requires push security, set `USTATAP_EXPO_ACCESS_TOKEN` in the server's secret manager. From the account page, enable device message notifications and test with two accounts on physical devices. The app uses generic lock-screen text and opens the authorized conversation when the recipient taps the notification.
 
-Administrators can grant operator view and decision permissions independently for registrations and complaints. Verify the change audit log and ensure the production login email provider can deliver staff verification codes.
+Administrators can grant operators registration approval and complaint-based blocking independently, or assign view-only access to either queue. Operator blocks require an open complaint, its eligible reported account, and a reason. The audit log links the action to its complaint. When upgrading an existing database, registration decision permission becomes approval permission. Existing complaint decision permission becomes complaint viewing until an administrator explicitly grants blocking. Verify the audit log and email code delivery for staff sign-in.
 
 ## Portfolio upgrades and store billing
 

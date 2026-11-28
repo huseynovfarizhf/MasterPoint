@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import { hashPassword, normalizeIdentifier } from './auth.mjs';
+import { idleTimeoutMs } from './activity.mjs';
+import { operatorPermissionPairs, operatorPermissions } from '../shared/staffPermissions.ts';
 
-export const operatorPermissions = [
-  'registration.view',
-  'registration.decide',
-  'complaints.view',
-  'complaints.decide',
-];
+const permissionValues = operatorPermissions.map(permission => "'" + permission + "'").join(',');
+const grantsTable = `CREATE TABLE IF NOT EXISTS staff_grants (
+  user_id TEXT NOT NULL REFERENCES staff_accounts(user_id) ON DELETE CASCADE,
+  permission TEXT NOT NULL CHECK (permission IN (${permissionValues})),
+  PRIMARY KEY(user_id, permission)
+) STRICT`;
 
 export function initStaff(db) {
   db.exec(`
@@ -15,12 +17,26 @@ export function initStaff(db) {
       created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
       removed_at TEXT
     ) STRICT;
-    CREATE TABLE IF NOT EXISTS staff_grants (
-      user_id TEXT NOT NULL REFERENCES staff_accounts(user_id) ON DELETE CASCADE,
-      permission TEXT NOT NULL CHECK (permission IN ('registration.view','registration.decide','complaints.view','complaints.decide')),
-      PRIMARY KEY(user_id, permission)
-    ) STRICT;
+    ${grantsTable};
     CREATE INDEX IF NOT EXISTS audit_by_actor_action ON audit_log(actor_id, action, created_at DESC);
+  `);
+  const schema = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'staff_grants'").get().sql;
+  if (schema.includes("'registration.approve'") && schema.includes("'complaints.block'")) return;
+
+  db.exec(`
+    ALTER TABLE staff_grants RENAME TO previous_staff_grants;
+    ${grantsTable};
+    INSERT OR IGNORE INTO staff_grants (user_id, permission)
+      SELECT user_id, CASE permission
+        WHEN 'registration.decide' THEN 'registration.approve'
+        WHEN 'complaints.decide' THEN 'complaints.view'
+        ELSE permission
+      END
+      FROM previous_staff_grants
+      WHERE permission IN (${permissionValues}, 'registration.decide', 'complaints.decide');
+    INSERT OR IGNORE INTO staff_grants (user_id, permission)
+      SELECT user_id, 'registration.view' FROM previous_staff_grants WHERE permission = 'registration.decide';
+    DROP TABLE previous_staff_grants;
   `);
 }
 
@@ -46,8 +62,13 @@ export function canStaff(user, permission) {
 export function requireStaff(ctx, permission) {
   const user = ctx.user?.id ? staffIdentity(ctx.db, ctx.db.prepare('SELECT * FROM users WHERE id = ?').get(ctx.user.id)) : null;
   if (!user) ctx.fail(401, 'auth_required');
-  if (ctx.digest && !ctx.db.prepare('SELECT 1 FROM sessions WHERE digest = ? AND user_id = ? AND expires_at > ?')
-    .get(ctx.digest, user.id, Date.now())) ctx.fail(401, 'auth_required');
+  if (ctx.digest) {
+    const now = Date.now();
+    const active = ctx.db.prepare(`
+      SELECT 1 FROM sessions WHERE digest = ? AND user_id = ? AND expires_at > ? AND last_activity_at > ?
+    `).get(ctx.digest, user.id, now, now - idleTimeoutMs);
+    if (!active) ctx.fail(401, 'auth_required');
+  }
   const required = Array.isArray(permission) ? permission : [permission];
   if (!required.some(scope => canStaff(user, scope))) ctx.fail(403, 'forbidden');
   return user;
@@ -61,11 +82,11 @@ export function recordStaffView(db, user, permission) {
   writeAudit(db, user.id, permission, permission.split('.')[0], 'queue', null, null);
 }
 
-export function writeAudit(db, actorId, action, targetType, targetId, reason, previousStatus) {
+export function writeAudit(db, actorId, action, targetType, targetId, reason, previousStatus, complaintId = null) {
   db.prepare(`
-    INSERT INTO audit_log (id, actor_id, action, target_type, target_id, reason, previous_status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(randomUUID(), actorId, action, targetType, targetId, reason, previousStatus, new Date().toISOString());
+    INSERT INTO audit_log (id, actor_id, action, target_type, target_id, reason, previous_status, complaint_id, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(randomUUID(), actorId, action, targetType, targetId, reason, previousStatus, complaintId, new Date().toISOString());
 }
 
 function selection(ctx, input) {
@@ -74,8 +95,8 @@ function selection(ctx, input) {
     ctx.fail(400, 'invalid_permissions');
   }
   const result = operatorPermissions.filter(permission => input.includes(permission));
-  for (const scope of ['registration', 'complaints']) {
-    if (result.includes(scope + '.decide') && !result.includes(scope + '.view')) ctx.fail(400, 'invalid_permissions');
+  for (const [view, action] of operatorPermissionPairs) {
+    if (result.includes(action) && !result.includes(view)) ctx.fail(400, 'invalid_permissions');
   }
   return result;
 }

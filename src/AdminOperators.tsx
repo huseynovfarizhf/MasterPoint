@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, TextInput, View } from 'react-native';
 import { Check, Plus } from 'lucide-react-native';
-import { api, ApiError, type OperatorPermission } from './api';
+import { api, ApiError } from './api';
+import { operatorPermissionPairs, operatorPermissions, type OperatorPermission } from '../shared/staffPermissions';
 import { colors, type T } from './theme';
 
 type Operator = {
@@ -25,26 +26,20 @@ type Draft = {
 
 const permissionNames: Record<OperatorPermission, string> = {
   'registration.view': 'adminOperatorViewRegistrations',
-  'registration.decide': 'adminOperatorDecideRegistrations',
+  'registration.approve': 'adminOperatorApproveRegistrations',
   'complaints.view': 'adminOperatorViewComplaints',
-  'complaints.decide': 'adminOperatorDecideComplaints',
+  'complaints.block': 'adminOperatorBlockFromComplaints',
 };
-const permissions = Object.keys(permissionNames) as OperatorPermission[];
 const emptyDraft: Draft = { firstName: '', lastName: '', email: '', password: '', permissions: [] };
-const pairs = [
-  ['registration.view', 'registration.decide'],
-  ['complaints.view', 'complaints.decide'],
-] as const;
-
 function togglePermission(active: OperatorPermission[], permission: OperatorPermission) {
-  const pair = pairs.find(values => values.some(value => value === permission));
+  const pair = operatorPermissionPairs.find(values => values.some(value => value === permission));
   if (!pair) return active;
-  const [view, decide] = pair;
+  const [view, action] = pair;
   if (active.includes(permission)) {
-    return active.filter(value => value !== permission && (permission !== view || value !== decide));
+    return active.filter(value => value !== permission && (permission !== view || value !== action));
   }
-  return permission === decide && !active.includes(view)
-    ? [...active, view, decide]
+  return permission === action && !active.includes(view)
+    ? [...active, view, action]
     : [...active, permission];
 }
 
@@ -192,7 +187,7 @@ export function AdminOperators({ token, t, liveRevision }: { token: string; t: T
       )}
       <Text style={styles.label}>{t('adminOperatorPermissions')}</Text>
       <View style={styles.permissions}>
-        {permissions.map(permission => {
+        {operatorPermissions.map(permission => {
           const checked = draft.permissions.includes(permission);
           return (
             <Pressable key={permission} accessibilityRole="checkbox" accessibilityState={{ checked }}

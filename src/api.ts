@@ -3,7 +3,9 @@ import { Platform } from 'react-native';
 import { communityRulesHeader, communityRulesVersion, isCommunitySubmission } from '../shared/community';
 import { confirmCommunityRules } from './Terms';
 
-export type OperatorPermission = 'registration.view' | 'registration.decide' | 'complaints.view' | 'complaints.decide';
+import type { OperatorPermission } from '../shared/staffPermissions';
+
+export type { OperatorPermission };
 
 export type User = {
   id: string;

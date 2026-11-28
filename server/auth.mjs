@@ -196,6 +196,7 @@ export async function setupAuth(db, activityOptions) {
   }
 
   async function register(ctx, input) {
+    if (ctx.user?.role === 'operator') ctx.fail(403, 'forbidden');
     const identifier = normalizeIdentifier(input.identifier, input.method, true);
     if (!identifier || !['email', 'phone'].includes(input.method)) ctx.fail(400, 'invalid_identifier');
     if (!['customer', 'professional'].includes(input.role)) ctx.fail(400, 'invalid_role');

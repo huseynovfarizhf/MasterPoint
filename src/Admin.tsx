@@ -63,6 +63,8 @@ type ComplaintRecord = {
   reporterName: string | null;
   reason: string;
   status: ReportStatus;
+  canBlockReportedAccount?: boolean;
+  blockTargetName?: string | null;
   resolution: string | null;
   createdAt: string;
 };
@@ -97,6 +99,7 @@ type AuditRecord = {
   action: string;
   targetType: string;
   targetId: string;
+  complaintId?: string | null;
   reason: string | null;
   createdAt: string;
 };
@@ -111,13 +114,14 @@ type Dashboard = {
 type Section = 'approvals' | 'users' | 'complaints' | 'payments' | 'reviews' | 'audit' | 'operators';
 type Entity = Exclude<Section, 'approvals' | 'audit' | 'operators'>;
 type Decision = {
-  entity: Entity;
   id: string;
-  status: Status;
   label: string;
   reasonRequired?: boolean;
   destructive?: boolean;
-};
+} & (
+  | { entity: Entity; status: Status; kind?: never }
+  | { entity: 'complaints'; kind: 'blockReportedAccount'; blockTargetName?: string | null }
+);
 type AdminProps = {
   session: Session;
   t: T;
@@ -175,6 +179,7 @@ const auditLabels: Record<string, string> = {
   'account.unblocked': 'adminUnblock',
   'report.resolved': 'adminResolve',
   'report.dismissed': 'adminDismiss',
+  'report.blocked': 'adminAuditComplaintBlocked',
   'package.approved': 'adminConfirmPayment',
   'package.rejected': 'adminReject',
   'review.published': 'adminRestore',
@@ -279,8 +284,8 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
   const scope = session.user.role + ':' + permissions.join(',');
   const canViewRegistrations = fullAccess || permissions.includes('registration.view');
   const canViewComplaints = fullAccess || permissions.includes('complaints.view');
-  const canDecideRegistrations = fullAccess || permissions.includes('registration.decide');
-  const canDecideComplaints = fullAccess || permissions.includes('complaints.decide');
+  const canApproveRegistrations = fullAccess || permissions.includes('registration.approve');
+  const canBlockReportedAccount = fullAccess || permissions.includes('complaints.block');
   const allowedSections = sections.filter(({ id }) => fullAccess
     || (id === 'approvals' && canViewRegistrations)
     || (id === 'complaints' && canViewComplaints));
@@ -403,7 +408,8 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
 
   const submitDecision = async () => {
     if (!decision || saving) return;
-    if (decision.reasonRequired && !reason.trim()) {
+    const decisionReason = reason.trim();
+    if ((decision.reasonRequired || decision.kind === 'blockReportedAccount') && !decisionReason) {
       setActionError('adminReasonRequired');
       return;
     }
@@ -411,17 +417,19 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     setSaving(true);
     setActionError(null);
     try {
-      await api('/admin/' + decision.entity + '/' + encodeURIComponent(decision.id), {
-        method: 'PATCH',
-        body: { status: decision.status, reason: reason.trim() || undefined },
-        token: session.token,
-      });
+      const path = '/admin/' + decision.entity + '/' + encodeURIComponent(decision.id);
+      if (decision.kind === 'blockReportedAccount') {
+        await api(path + '/block', { method: 'POST', body: { reason: decisionReason }, token: session.token });
+      } else {
+        await api(path, { method: 'PATCH', body: { status: decision.status, reason: decisionReason || undefined }, token: session.token });
+      }
       setDecision(null);
       setNotice('adminDecisionSaved');
       await load(true);
     } catch (error) {
       const errorLabels: Record<string, string> = {
         invalid_transition: 'adminInvalidTransition', account_unverified: 'adminAccountUnverified',
+        complaint_target_unavailable: 'adminComplaintBlockUnavailable',
       };
       setActionError(error instanceof ApiError ? errorLabels[error.code] ?? 'adminActionFailed' : 'adminActionFailed');
     } finally {
@@ -468,8 +476,14 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         {decision.label === 'adminConfirmPayment' && (
           <Text style={styles.body}>{t('adminVerifyPayment')}</Text>
         )}
+        {decision.kind === 'blockReportedAccount' && (
+          <Text style={styles.body}>{t('adminBlockReportedAccountBody')}</Text>
+        )}
+        {decision.kind === 'blockReportedAccount' && decision.blockTargetName && (
+          <Text style={styles.body}>{t('adminBlockComplaintTarget', { name: decision.blockTargetName })}</Text>
+        )}
         <Text style={styles.detailName}>
-          {t('adminReason')}{decision.reasonRequired && ' *'}
+          {t('adminReason')}{(decision.reasonRequired || decision.kind === 'blockReportedAccount') && ' *'}
         </Text>
         <TextInput
           accessibilityLabel={t('adminReason')}
@@ -502,6 +516,9 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     const expanded = expandedUser === user.id;
     const reviews = expanded ? data?.reviews.filter(review => review.authorUserId === user.id) : null;
     const entity = 'users';
+    const pending = user.status === 'pending';
+    const canApprove = pending && user.verified && canApproveRegistrations;
+    const canManageUser = user.role !== 'admin' && user.role !== 'operator' && (fullAccess || canApprove);
     return (
       <View key={user.id} style={styles.record}>
         <View style={styles.recordHeader}>
@@ -514,7 +531,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
           </View>
           <Pill status={user.status} t={t} />
         </View>
-        {user.status === 'pending' && !user.verified && (
+        {pending && !user.verified && (
           <Text style={styles.warning}>{t('adminUnverified')}</Text>
         )}
         {fullAccess && <Pressable
@@ -548,10 +565,10 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
             )}
           </View>
         )}
-        {canDecideRegistrations && user.role !== 'admin' && user.role !== 'operator' && (
+        {canManageUser && (
           <View style={styles.actions}>
-            {user.status === 'pending' && user.verified && action({ entity, id: user.id, status: 'approved', label: 'adminApprove' }, true)}
-            {user.status === 'pending' && action({
+            {canApprove && action({ entity, id: user.id, status: 'approved', label: 'adminApprove' }, true)}
+            {fullAccess && pending && action({
               entity, id: user.id, status: 'rejected', label: 'adminReject', reasonRequired: true,
             })}
             {fullAccess && user.status !== 'blocked' && action({
@@ -560,7 +577,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
             {fullAccess && user.status === 'blocked' && action({ entity, id: user.id, status: 'approved', label: 'adminUnblock' }, true)}
           </View>
         )}
-        {canDecideRegistrations && decisionForm(entity, user.id)}
+        {canManageUser && decisionForm(entity, user.id)}
       </View>
     );
   };
@@ -569,13 +586,19 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     const entity = 'complaints';
     const profileId = complaint.targetProfessionalId ??
       (complaint.targetType === 'professional' ? complaint.targetId : null);
+    const openProfile = profileId && onProfile ? () => onProfile(profileId) : null;
+    const open = complaint.status === 'open';
+    const canDecide = fullAccess && open;
+    const canBlock = canBlockReportedAccount && open && complaint.canBlockReportedAccount === true;
+    const targetType = t(targetLabels[complaint.targetType] ?? 'adminTarget');
+    const title = complaint.targetLabel || complaint.blockTargetName || complaint.targetId;
     return (
       <View key={complaint.id} style={styles.record}>
         <View style={styles.recordHeader}>
           <View style={styles.flex}>
-            <Text style={styles.recordTitle}>{complaint.targetLabel || complaint.targetId}</Text>
+            <Text style={styles.recordTitle}>{title || targetType}</Text>
             <Text style={styles.recordMeta}>
-              {t(targetLabels[complaint.targetType] ?? 'adminTarget')} · {formatDate(complaint.createdAt, locale)}
+              {title ? targetType + ' · ' : ''}{formatDate(complaint.createdAt, locale)}
             </Text>
           </View>
           <Pill status={complaint.status} t={t} />
@@ -583,18 +606,16 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         <Text selectable style={styles.body}>{complaint.reason}</Text>
         {fullAccess && <Text style={styles.recordMeta}>{complaint.reporterName || t('adminGuest')}</Text>}
         <Detail label={t('adminReason')} value={complaint.resolution} />
-        <View style={styles.actions}>
-          {profileId && onProfile && (
-            <Button label={t('adminViewProfile')} onPress={() => onProfile(profileId)} />
-          )}
-          {canDecideComplaints && complaint.status === 'open' && action({
-            entity, id: complaint.id, status: 'resolved', label: 'adminResolve', reasonRequired: true,
-          }, true)}
-          {canDecideComplaints && complaint.status === 'open' && action({
-            entity, id: complaint.id, status: 'dismissed', label: 'adminDismiss', reasonRequired: true,
-          })}
-        </View>
-        {canDecideComplaints && decisionForm(entity, complaint.id)}
+        {(openProfile || canDecide || canBlock) && (
+          <View style={styles.actions}>
+            {openProfile && <Button label={t('adminViewProfile')} onPress={openProfile} />}
+            {canDecide && action({ entity, id: complaint.id, status: 'resolved', label: 'adminResolve', reasonRequired: true }, true)}
+            {canDecide && action({ entity, id: complaint.id, status: 'dismissed', label: 'adminDismiss', reasonRequired: true })}
+            {canBlock && action({ entity, id: complaint.id, kind: 'blockReportedAccount', label: 'adminBlockReportedAccount',
+              blockTargetName: complaint.blockTargetName, destructive: true })}
+          </View>
+        )}
+        {(decision?.kind === 'blockReportedAccount' ? canBlock : canDecide) && decisionForm(entity, complaint.id)}
       </View>
     );
   };
@@ -666,6 +687,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         </View>
       </View>
       <Detail label={t(targetLabels[entry.targetType] ?? 'adminTarget')} value={entry.targetId} />
+      {entry.targetType !== 'complaint' && <Detail label={t('adminComplaints')} value={entry.complaintId} />}
       {entry.reason && <Detail label={t('adminReason')} value={entry.reason} />}
     </View>
   );
@@ -721,14 +743,14 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     <ScrollView
       ref={scroller}
       style={styles.root}
-      contentContainerStyle={[styles.page, compact && styles.compactPage]}
+      contentContainerStyle={[styles.page, compact && styles.compactPage, canViewComplaints && complaintPopup && styles.pageWithNotice]}
       keyboardShouldPersistTaps="handled"
     >
       <View style={[styles.heading, compact && styles.headingCompact]}>
         <View style={styles.flex}>
           <View style={styles.titleLine}>
             <View style={styles.headingIcon}><ShieldCheck size={23} color={colors.primary} /></View>
-            <Text accessibilityRole="header" style={styles.title}>{t(fullAccess ? 'adminTitle' : 'adminOperatorTitle')}</Text>
+            <Text accessibilityRole="header" style={styles.title}>{t('adminTitle')}</Text>
           </View>
           <Text style={styles.subtitle}>{t(fullAccess ? 'adminSubtitle' : 'adminOperatorSubtitle')}</Text>
         </View>
@@ -906,7 +928,8 @@ const styles = StyleSheet.create({
   incoming: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, borderRadius: 11, backgroundColor: colors.blueTint },
   incomingLink: { paddingVertical: 8, minHeight: 40, justifyContent: 'center' },
   dismissIncoming: { width: 42, height: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 9 },
-  complaintPopupContainer: { position: 'absolute', top: 12, right: 12, left: 12, zIndex: 12, alignItems: 'flex-end' },
+  pageWithNotice: { paddingBottom: 165 },
+  complaintPopupContainer: { position: 'absolute', bottom: 12, right: 12, left: 12, zIndex: 12, alignItems: 'flex-end' },
   complaintPopup: { width: '100%', maxWidth: 350, padding: 12, gap: 10, borderRadius: 14, borderWidth: 1, borderColor: colors.line, backgroundColor: colors.surface, shadowColor: colors.navy, shadowOffset: { width: 0, height: 4 }, shadowOpacity: 0.16, shadowRadius: 12, elevation: 8 },
   complaintPopupHeading: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   layout: { flexDirection: 'column', gap: 14 },
