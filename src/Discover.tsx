@@ -226,7 +226,8 @@ function ProfessionalCard({ item, catalog, locale, t, saved, open, toggle }: {
   item: Professional; catalog: Catalog; locale: Locale; t: T; saved: boolean; open: () => void; toggle: () => void;
 }) {
   const name = item.firstName + ' ' + item.lastName;
-  const display = availabilityColors[item.availability] ?? availabilityColors.away;
+  const availability = item.effectiveAvailability === 'away' ? 'away' : item.availability;
+  const display = availabilityColors[availability] ?? availabilityColors.away;
   const number = new Intl.NumberFormat(locale, { maximumFractionDigits: 1, minimumFractionDigits: 1 });
   const money = new Intl.NumberFormat(locale, { maximumFractionDigits: 2 });
   return (
@@ -258,7 +259,7 @@ function ProfessionalCard({ item, catalog, locale, t, saved, open, toggle }: {
           </View>
           <View style={[styles.availability, { backgroundColor: display.background }]}>
             <View style={[styles.availabilityDot, { backgroundColor: display.dot }]} />
-            <Text style={[styles.availabilityText, { color: display.ink }]}>{t('status.' + item.availability)}</Text>
+            <Text style={[styles.availabilityText, { color: display.ink }]}>{t('status.' + availability)}</Text>
           </View>
         </View>
         <PortfolioThumbs item={item} />

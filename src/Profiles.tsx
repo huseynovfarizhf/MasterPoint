@@ -129,7 +129,8 @@ export function ProfessionalScreen(props: ProfileProps) {
   const category = categoryName(professional.categoryId, catalog, t)
   const price = professional.price == null ? t('profileNegotiable') : t('profilePriceFrom', { price: money(locale, professional.price) })
   const cover = professional.cover || projects.find((item) => item.images.length)?.images[0]
-  const availability = availabilityColors[professional.availability]
+  const availabilityState = professional.effectiveAvailability === 'away' ? 'away' : professional.availability
+  const availability = availabilityColors[availabilityState]
   const methods = token && contactMethods?.key === id + token ? contactMethods : undefined
 
   async function contact(method: 'phone' | 'whatsapp' | 'chat') {
@@ -191,7 +192,7 @@ export function ProfessionalScreen(props: ProfileProps) {
           <View style={styles.identityStatus}>
             <View style={[styles.availability, { backgroundColor: availability.background }]}>
               <View style={[styles.dot, { backgroundColor: availability.dot }]} />
-              <Text style={[styles.availabilityText, { color: availability.ink }]}>{t(availabilityLabels[professional.availability])}</Text>
+              <Text style={[styles.availabilityText, { color: availability.ink }]}>{t(availabilityLabels[availabilityState])}</Text>
             </View>
             <Text style={styles.smallMuted}>{t(professional.online ? 'profilePresenceOnline' : 'profilePresenceOffline')}</Text>
           </View>

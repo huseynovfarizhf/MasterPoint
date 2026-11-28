@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { initFeatures, seedFeatures } from './features.mjs';
+import { initActivity } from './activity.mjs';
 
 const cities = [
   ['baku', 'Bakı', [['nasimi', 'Nəsimi'], ['yasamal', 'Yasamal'], ['narimanov', 'Nərimanov'], ['khatai', 'Xətai'], ['sabail', 'Səbail'], ['binagadi', 'Binəqədi'], ['sabunchu', 'Sabunçu'], ['surakhani', 'Suraxanı'], ['nizamibaku', 'Nizami'], ['qaradagh', 'Qaradağ'], ['khazar', 'Xəzər'], ['pirallahi', 'Pirallahı']]],
@@ -71,7 +72,8 @@ function coreSchema(db) {
     CREATE TABLE IF NOT EXISTS sessions (
       digest TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      expires_at INTEGER NOT NULL
+      expires_at INTEGER NOT NULL,
+      last_activity_at INTEGER NOT NULL DEFAULT 0
     ) STRICT;
     CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions(user_id);
 
@@ -186,6 +188,7 @@ export function openDatabase(file) {
   db.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000');
   transaction(db, () => {
     coreSchema(db);
+    initActivity(db);
     initFeatures(db);
     seedCatalog(db);
   });

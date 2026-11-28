@@ -1,15 +1,18 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   ActivityIndicator, Image, Modal, Platform, Pressable, ScrollView, StyleSheet, Text,
   TextInput, View, type TextInputProps,
 } from 'react-native';
 import {
   ArrowLeft, ArrowRight, BriefcaseBusiness, Check, ChevronDown, CircleUserRound,
-  Clock3, ImagePlus, LogOut, Mail, Plus, Shield, Smartphone, Trash2, X,
+  Clock3, ImagePlus, LogOut, Mail, Plus, Shield, Smartphone, Trash2, Wifi, X,
 } from 'lucide-react-native';
 import * as ImagePicker from 'expo-image-picker';
 import { ApiError, api, imageUri, type Catalog, type Project, type Session, type User } from './api';
 import type { Locale } from './i18n';
+import { useLiveRevision } from './live';
+import { PhoneInput, phoneCountryName } from './PhoneInput';
+import { parseSelectedPhone, readPhone } from './phone';
 import { colors, type T } from './theme';
 
 export { ChatScreen } from './AccountChat';
@@ -17,6 +20,7 @@ export { ChatScreen } from './AccountChat';
 type Role = 'customer' | 'professional';
 type Method = 'email' | 'phone';
 type Availability = 'online' | 'away' | 'busy';
+type Visibility = 'online' | 'offline';
 type AuthMode = 'login' | 'register' | 'verify' | 'recover' | 'reset';
 
 type EditorProfile = {
@@ -29,6 +33,8 @@ type EditorProfile = {
   whatsapp?: string | null;
   experience?: number | null;
   availability: Availability;
+  online?: boolean;
+  effectiveAvailability?: Availability | 'offline';
 };
 
 type Package = { id: string; extraSlots: number; price?: number | null; active?: boolean };
@@ -74,20 +80,22 @@ export function AccountScreen({
           manualUpgradesEnabled={manualUpgradesEnabled}
         />
       ) : (
-        <AuthForm t={t} onSession={onSession} initialMode={initialMode} initialRole={initialRole} />
+        <AuthForm t={t} locale={locale} onSession={onSession} initialMode={initialMode} initialRole={initialRole} />
       )}
     </ScrollView>
   );
 }
 
-function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreenProps,
-  't' | 'onSession' | 'initialMode' | 'initialRole'>) {
+function AuthForm({ t, locale, onSession, initialMode, initialRole }: Pick<AccountScreenProps,
+  't' | 'locale' | 'onSession' | 'initialMode' | 'initialRole'>) {
   const [mode, setMode] = useState<AuthMode>(initialMode ?? 'login');
   const [method, setMethod] = useState<Method>('email');
   const [role, setRole] = useState<Role>(initialRole ?? 'customer');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
-  const [identifier, setIdentifier] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState(() => readPhone());
+  const [challengeIdentifier, setChallengeIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [demoCode, setDemoCode] = useState<string>();
@@ -111,7 +119,8 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
     setPasswordReset(false);
   }
 
-  function openVerification(challenge: VerificationChallenge) {
+  function openVerification(challenge: VerificationChallenge, contact: string) {
+    setChallengeIdentifier(contact);
     setDemoCode(challenge.demoCode);
     setCode('');
     setMode('verify');
@@ -124,9 +133,9 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
     setResent(false);
     try {
       const challenge = await api<VerificationChallenge>('/auth/resend', {
-        method: 'POST', body: { identifier: identifier.trim(), password },
+        method: 'POST', body: { identifier: challengeIdentifier, password },
       });
-      openVerification(challenge);
+      openVerification(challenge, challengeIdentifier);
       setResent(true);
     } catch (error) {
       setNotice(accountError(error));
@@ -139,8 +148,14 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
     if (busy) return;
     setNotice('');
     setResent(false);
-    const contact = identifier.trim();
     const requiresCode = mode === 'verify' || mode === 'reset';
+    const contact = requiresCode ? challengeIdentifier : method === 'email'
+      ? email.trim()
+      : parseSelectedPhone(phone, mode === 'register')?.number;
+    if (!requiresCode && method === 'phone' && phone.national.trim() && !contact) {
+      setNotice('phone.invalidNumber');
+      return;
+    }
     const requiresPassword = mode !== 'verify' && mode !== 'recover';
     const missingRequiredInfo = !contact || (requiresCode && !/^\d{6}$/.test(code)) || (requiresPassword && !password);
     if (missingRequiredInfo || (mode === 'register' && (!firstName.trim() || !lastName.trim()))) {
@@ -157,6 +172,7 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
         const recovery = await api<{ demoCode?: string }>('/auth/recover', {
           method: 'POST', body: { identifier: contact },
         });
+        setChallengeIdentifier(contact);
         setDemoCode(recovery.demoCode);
         setCode('');
         setPassword('');
@@ -173,13 +189,13 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
           method: 'POST',
           body: { firstName: firstName.trim(), lastName: lastName.trim(), role, method, identifier: contact, password },
         });
-        openVerification(challenge);
+        openVerification(challenge, contact);
       } else {
         const next = await api<Session | VerificationChallenge>(mode === 'verify' ? '/auth/verify' : '/auth/login', {
           method: 'POST',
           body: mode === 'verify' ? { identifier: contact, code } : { identifier: contact, password },
         });
-        if ('verificationRequired' in next) openVerification(next);
+        if ('verificationRequired' in next) openVerification(next, contact);
         else onSession(next);
       }
     } catch (error) {
@@ -191,20 +207,23 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
 
   const authTitle = t(mode === 'verify' ? 'account.verify' : mode === 'recover' ? 'account.recover' :
     mode === 'reset' ? 'account.reset' : 'account.welcome');
-  const authDescription = mode === 'verify' ? t('account.verifyIntro', { identifier }) :
+  const authDescription = mode === 'verify' ? t('account.verifyIntro', { identifier: challengeIdentifier }) :
     t(mode === 'recover' ? 'account.recoverIntro' : mode === 'reset' ? 'account.resetIntro' : 'account.intro');
-  const contactField = (
-    <Field label={t(method === 'email' ? 'account.email' : 'account.phone')}
-      placeholder={t(method === 'email' ? 'account.emailHint' : 'account.phoneHint')}
-      value={identifier} onChangeText={setIdentifier} autoCapitalize="none" autoCorrect={false}
-      keyboardType={method === 'email' ? 'email-address' : 'phone-pad'} maxLength={254}
-      autoComplete={method === 'email' ? 'email' : 'tel'} />
+  const contactField = method === 'phone' ? (
+    <PhoneInput label={t('account.phone')} value={phone} onChange={(value) => {
+      setPhone(value);
+      setNotice('');
+    }} t={t} locale={locale} disabled={busy} />
+  ) : (
+    <Field label={t('account.email')} placeholder={t('account.emailHint')} value={email}
+      onChangeText={(value) => { setEmail(value); setNotice(''); }} autoCapitalize="none" autoCorrect={false}
+      keyboardType="email-address" maxLength={254} autoComplete="email" editable={!busy} />
   );
+  const noticeText = notice ? t(notice, { country: phoneCountryName(phone.country, locale) }) : '';
   const contactMethod = (
     <Segments values={['email', 'phone']} selected={method}
       labels={[t('account.email'), t('account.phone')]} icons={[Mail, Smartphone]} onChange={(next) => {
         setMethod(next);
-        setIdentifier('');
         setNotice('');
       }} />
   );
@@ -227,7 +246,7 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
             {mode === 'reset' ? <Field label={t('account.newPassword')} value={password}
               onChangeText={setPassword} secureTextEntry autoComplete="new-password"
               placeholder={t('account.passwordHint')} maxLength={128} onSubmitEditing={submit} /> : null}
-            <Notice text={notice ? t(notice) : ''} />
+            <Notice text={noticeText} />
             <Action label={authTitle} onPress={submit} busy={busy} icon={<Check color="#fff" size={18} />} />
             <View style={styles.actions}>
               {mode === 'verify' ? <Action label={t('account.resend')} onPress={resendCode}
@@ -240,7 +259,7 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
           <>
             {contactMethod}
             {contactField}
-            <Notice text={notice ? t(notice) : ''} />
+            <Notice text={noticeText} />
             <Action label={t('account.requestReset')} onPress={submit} busy={busy} />
             <Action label={t('account.back')} onPress={() => changeMode('login')} variant="secondary" disabled={busy} />
           </>
@@ -270,7 +289,7 @@ function AuthForm({ t, onSession, initialMode, initialRole }: Pick<AccountScreen
               secureTextEntry autoCapitalize="none" maxLength={128} onSubmitEditing={submit}
               autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
               placeholder={mode === 'register' ? t('account.passwordHint') : undefined} />
-            <Notice text={notice ? t(notice) : ''} />
+            <Notice text={noticeText} />
             {passwordReset ? <Notice text={t('account.passwordReset')} kind="success" /> : null}
             <Action
               label={t(mode === 'login' ? 'account.signIn' : 'account.register')}
@@ -365,6 +384,7 @@ function SignedInAccount({ session, onSession, catalog, t, locale, manualUpgrade
         ? <ProfessionalTools token={token} catalog={catalog} t={t} locale={locale}
           manualUpgrades={!!manualUpgradesEnabled && (Platform.OS === 'web' || __DEV__)} />
         : null}
+      {approved && user.role === 'customer' ? <CustomerVisibility session={session} onSession={onSession} t={t} /> : null}
       <View style={[styles.card, styles.stack]}>
         <Text style={styles.sectionTitle}>{t('account.accountDetails')}</Text>
         {user.identifier ? <Text selectable style={styles.muted}>{user.identifier}</Text> : null}
@@ -389,28 +409,106 @@ function SignedInAccount({ session, onSession, catalog, t, locale, manualUpgrade
   );
 }
 
+function LiveConnection({ online, t }: { online?: boolean; t: T }) {
+  if (online === undefined) return null;
+  const color = online ? colors.green : colors.muted;
+  return (
+    <View style={styles.connection}>
+      <Wifi size={16} color={color} />
+      <Text style={[styles.connectionText, { color }]}>
+        {t('account.connection')} · {t(online ? 'account.connected' : 'account.disconnected')}
+      </Text>
+    </View>
+  );
+}
+
+function CustomerVisibility({ session, onSession, t }: {
+  session: Session; onSession: (session: Session | null) => void; t: T;
+}) {
+  const visibility = session.user.visibility ?? 'online';
+  const [draft, setDraft] = useState<Visibility | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  async function save() {
+    if (!draft || draft === visibility || busy) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      const next = await api<{ visibility: Visibility; activityAt: number; idleExpiresAt: number }>('/me/presence', {
+        method: 'PATCH', body: { visibility: draft }, token: session.token,
+      });
+      onSession({ ...session, user: { ...session.user, ...next } });
+      setDraft(null);
+      setNotice('account.availabilitySaved');
+    } catch (error) {
+      setNotice(accountError(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <View style={[styles.card, styles.stack]}>
+      <View style={[styles.item, styles.statusHeader]}>
+        <Text accessibilityRole="header" style={styles.sectionTitle}>{t('account.onlineStatus')}</Text>
+        <View style={styles.statusDetails}>
+          {session.user.effectiveAvailability === 'away' && <Text style={styles.awayStatus}>{t('status.away')}</Text>}
+          <LiveConnection online={session.user.online} t={t} />
+        </View>
+      </View>
+      <Text style={styles.muted}>{t('account.onlineStatusIntro')}</Text>
+      <Segments values={['online', 'offline']} selected={draft ?? visibility} disabled={busy}
+        labels={[t('account.showOnline'), t('account.showOffline')]} dots={[colors.green, colors.muted]}
+        onChange={(value) => { setDraft(value); setNotice(''); }} />
+      <Notice text={notice ? t(notice) : ''} kind={notice === 'account.availabilitySaved' ? 'success' : 'error'} />
+      <View style={styles.actions}>
+        <Action label={t('account.save')} onPress={save} busy={busy}
+          disabled={!draft || draft === visibility} icon={<Check size={18} color="#fff" />} />
+      </View>
+    </View>
+  );
+}
+
 function ProfessionalTools({ token, catalog, t, locale, manualUpgrades }: {
   token: string; catalog: Catalog; t: T; locale: Locale; manualUpgrades: boolean;
 }) {
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
-  const [tab, setTab] = useState<'profile' | 'portfolio' | 'packages'>('portfolio');
+  const [tab, setTab] = useState<'profile' | 'portfolio' | 'packages'>('profile');
   const [loadError, setLoadError] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const revision = useLiveRevision();
+  const writeVersion = useRef(0);
+  const loaded = dashboard !== null;
 
   useEffect(() => {
     const controller = new AbortController();
     api<Dashboard>('/me/professional', { token, signal: controller.signal }).then((data) => {
       setDashboard(data);
       setLoadError(false);
-      if (!data.profile?.cityId) setTab('profile');
     }).catch(() => {
       if (!controller.signal.aborted) setLoadError(true);
     });
     return () => controller.abort();
   }, [token, refresh]);
 
+  useEffect(() => {
+    if (!loaded) return;
+    const controller = new AbortController();
+    const version = writeVersion.current;
+    void api<Dashboard>('/me/professional', { token, signal: controller.signal }).then((data) => {
+      if (!controller.signal.aborted && version === writeVersion.current) setDashboard(data);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [loaded, revision, token]);
+
+  function applyDashboard(value: Dashboard) {
+    writeVersion.current += 1;
+    setDashboard(value);
+  }
+
   async function reload() {
-    setDashboard(await api<Dashboard>('/me/professional', { token }));
+    applyDashboard(await api<Dashboard>('/me/professional', { token }));
   }
 
   if (loadError) return <View style={styles.card}>
@@ -424,11 +522,15 @@ function ProfessionalTools({ token, catalog, t, locale, manualUpgrades }: {
 
   return (
     <View style={styles.stack}>
-      <Segments values={['portfolio', 'profile', 'packages']} selected={tab}
-        labels={[t('account.myWork'), t('account.editProfile'), t('account.packages')]} onChange={setTab} />
+      <Segments values={['profile', 'portfolio', 'packages']} selected={tab}
+        labels={[t('account.personalProfile'), t('account.myWork'), t('account.packages')]} onChange={setTab} />
       {tab === 'profile' ? (
-        <ProfileEditor key={dashboard.profile?.cityId ? 'saved' : 'new'} profile={dashboard.profile}
-          catalog={catalog} token={token} t={t} reload={reload} />
+        <>
+          {dashboard.profile && <ProfessionalAvailability profile={dashboard.profile}
+            token={token} t={t} onSaved={applyDashboard} />}
+          <ProfileEditor profile={dashboard.profile} catalog={catalog} token={token}
+            t={t} locale={locale} onSaved={applyDashboard} />
+        </>
       ) : null}
       {tab === 'portfolio' ? (
         <Portfolio dashboard={dashboard} token={token} t={t} onUpgrade={() => setTab('packages')} reload={reload} />
@@ -440,10 +542,62 @@ function ProfessionalTools({ token, catalog, t, locale, manualUpgrades }: {
   );
 }
 
-function ProfileEditor({ profile, catalog, token, t, reload }: {
-  profile: EditorProfile | null; catalog: Catalog; token: string; t: T; reload: () => Promise<void>;
+function ProfessionalAvailability({ profile, token, t, onSaved }: {
+  profile: EditorProfile; token: string; t: T; onSaved: (dashboard: Dashboard) => void;
+}) {
+  const [draft, setDraft] = useState<Availability | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState('');
+
+  async function save() {
+    if (!draft || draft === profile.availability || busy) return;
+    setBusy(true);
+    setNotice('');
+    try {
+      const result = await api<Dashboard>('/me/professional/availability', {
+        method: 'PATCH', token, body: { availability: draft },
+      });
+      onSaved(result);
+      setDraft(null);
+      setNotice('account.availabilitySaved');
+    } catch (error) {
+      setNotice(accountError(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <View style={[styles.card, styles.stack]}>
+      <View style={[styles.item, styles.statusHeader]}>
+        <Text accessibilityRole="header" style={styles.sectionTitle}>{t('account.availability')}</Text>
+        <View style={styles.statusDetails}>
+          {profile.effectiveAvailability === 'away' && <Text style={styles.awayStatus}>{t('status.away')}</Text>}
+          <LiveConnection online={profile.online} t={t} />
+        </View>
+      </View>
+      <Text style={styles.muted}>{t('account.availabilityIntro')}</Text>
+      <Segments values={availabilityOptions} selected={draft ?? profile.availability} disabled={busy}
+        labels={availabilityOptions.map((value) => t(`account.${value}`))}
+        dots={[colors.green, colors.amber, colors.red]}
+        onChange={(value) => { setDraft(value); setNotice(''); }} />
+      <Notice text={notice ? t(notice) : ''} kind={notice === 'account.availabilitySaved' ? 'success' : 'error'} />
+      <View style={styles.actions}>
+        <Action label={t('account.save')} onPress={save} busy={busy}
+          disabled={!draft || draft === profile.availability} icon={<Check size={18} color="#fff" />} />
+      </View>
+    </View>
+  );
+}
+
+function ProfileEditor({ profile, catalog, token, t, locale, onSaved }: {
+  profile: EditorProfile | null; catalog: Catalog; token: string; t: T; locale: Locale;
+  onSaved: (dashboard: Dashboard) => void;
 }) {
   const [form, setForm] = useState<EditorProfile>(profile ?? emptyProfile);
+  const [publicPhone, setPublicPhone] = useState(() => readPhone(profile?.phone));
+  const [whatsapp, setWhatsapp] = useState(() => readPhone(profile?.whatsapp));
+  const [invalidContact, setInvalidContact] = useState<'phone' | 'whatsapp' | null>(null);
   const [price, setPrice] = useState(profile?.price?.toString() ?? '');
   const [experience, setExperience] = useState(profile?.experience?.toString() ?? '');
   const [negotiable, setNegotiable] = useState(profile?.price == null);
@@ -473,17 +627,31 @@ function ProfileEditor({ profile, catalog, token, t, reload }: {
       setNotice('account.invalidExperience');
       return;
     }
+    const canonicalPhone = parseSelectedPhone(publicPhone)?.number;
+    const canonicalWhatsapp = parseSelectedPhone(whatsapp)?.number;
+    if (publicPhone.national.trim() && !canonicalPhone) {
+      setInvalidContact('phone');
+      setNotice('phone.invalidNumber');
+      return;
+    }
+    if (whatsapp.national.trim() && !canonicalWhatsapp) {
+      setInvalidContact('whatsapp');
+      setNotice('phone.invalidNumber');
+      return;
+    }
     setBusy(true);
     setNotice('');
     try {
-      await api('/me/professional', {
+      const saved = await api<Dashboard>('/me/professional', {
         method: 'PUT', token,
         body: {
-          ...form, bio: form.bio.trim(), price: negotiable ? null : amount,
+          cityId: form.cityId, localityId: form.localityId, categoryId: form.categoryId,
+          bio: form.bio.trim(), price: negotiable ? null : amount,
+          phone: canonicalPhone ?? null, whatsapp: canonicalWhatsapp ?? null,
           experience: experience.trim() ? Number(experience) : null,
         },
       });
-      await reload();
+      onSaved(saved);
       setNotice('account.saved');
     } catch (error) {
       setNotice(accountError(error));
@@ -521,21 +689,17 @@ function ProfileEditor({ profile, catalog, token, t, reload }: {
           keyboardType="decimal-pad" maxLength={14} /> : null}
       </View>
       <View style={styles.fieldRow}>
-        <Field label={t('account.publicPhone')} value={form.phone ?? ''} autoComplete="tel"
-          onChangeText={(phone) => update({ phone })} keyboardType="phone-pad" maxLength={20} />
-        <Field label={t('account.whatsapp')} value={form.whatsapp ?? ''}
-          onChangeText={(whatsapp) => update({ whatsapp })} keyboardType="phone-pad" maxLength={20} />
+        <PhoneInput label={t('account.publicPhone')} value={publicPhone} t={t} locale={locale}
+          onChange={(value) => { setPublicPhone(value); setNotice(''); }} disabled={busy} />
+        <PhoneInput label={t('account.whatsapp')} value={whatsapp} t={t} locale={locale}
+          onChange={(value) => { setWhatsapp(value); setNotice(''); }} disabled={busy} />
       </View>
+      <Text style={styles.muted}>{t('account.phoneContactIntro')}</Text>
       <Field label={t('account.experience')} value={experience} onChangeText={setExperience}
         keyboardType="number-pad" maxLength={3} />
-      <View style={styles.field}>
-        <Text style={styles.label}>{t('account.availability')}</Text>
-        <Segments values={availabilityOptions} selected={form.availability}
-          labels={availabilityOptions.map((value) => t(`account.${value}`))}
-          dots={[colors.green, colors.amber, colors.red]}
-          onChange={(availability) => update({ availability })} />
-      </View>
-      <Notice text={notice ? t(notice) : ''} kind={notice === 'account.saved' ? 'success' : 'error'} />
+      <Notice text={notice ? t(notice, {
+        country: phoneCountryName(invalidContact === 'whatsapp' ? whatsapp.country : publicPhone.country, locale),
+      }) : ''} kind={notice === 'account.saved' ? 'success' : 'error'} />
       <Action label={t('account.save')} onPress={submit} busy={busy} icon={<Check size={18} color="#fff" />} />
     </View>
   );
@@ -829,9 +993,9 @@ function Select({ label, options, value, onChange, t }: {
   );
 }
 
-function Segments<Value extends string>({ values, selected, labels, onChange, icons, dots }: {
+function Segments<Value extends string>({ values, selected, labels, onChange, icons, dots, disabled }: {
   values: readonly Value[]; selected: Value; labels: readonly string[];
-  onChange: (value: Value) => void; icons?: typeof Mail[]; dots?: string[];
+  onChange: (value: Value) => void; icons?: typeof Mail[]; dots?: string[]; disabled?: boolean;
 }) {
   return (
     <View style={styles.segments}>
@@ -839,8 +1003,8 @@ function Segments<Value extends string>({ values, selected, labels, onChange, ic
         const current = value === selected;
         const Icon = icons?.[index];
         return (
-          <Pressable key={value} accessibilityRole="tab" accessibilityState={{ selected: current }}
-            style={[styles.segment, current && styles.segmentActive]} onPress={() => onChange(value)}>
+          <Pressable key={value} accessibilityRole="tab" accessibilityState={{ selected: current, disabled }}
+            style={[styles.segment, current && styles.segmentActive]} disabled={disabled} onPress={() => onChange(value)}>
             {Icon ? <Icon size={16} color={current ? colors.primary : colors.muted} /> : null}
             {dots?.[index] ? <View style={[styles.dot, { backgroundColor: dots[index] }]} /> : null}
             <Text style={[styles.segmentText, current && styles.selectedText]}>{labels[index]}</Text>
@@ -990,6 +1154,11 @@ const styles = StyleSheet.create({
   progress: { backgroundColor: colors.blueTint, height: 8, borderRadius: 8, overflow: 'hidden' },
   progressFill: { height: '100%', backgroundColor: colors.primary, borderRadius: 8 },
   item: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  statusHeader: { justifyContent: 'space-between', flexWrap: 'wrap' },
+  statusDetails: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 7 },
+  awayStatus: { color: colors.amber, backgroundColor: '#FFF4D8', fontWeight: '700', fontSize: 12, borderRadius: 12, paddingHorizontal: 8, paddingVertical: 5 },
+  connection: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.canvas, borderRadius: 20, paddingHorizontal: 10, paddingVertical: 7 },
+  connectionText: { fontSize: 13, fontWeight: '700' },
   empty: { alignItems: 'center', paddingVertical: 30, gap: 13 },
   projectGrid: { flexDirection: 'row', gap: 14, flexWrap: 'wrap' },
   projectCard: { flexBasis: 255, flexGrow: 1, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line, borderRadius: 17, overflow: 'hidden' },

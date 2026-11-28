@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import {
   BadgeCheck,
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
@@ -23,13 +24,16 @@ import {
   ShieldCheck,
   Star,
   Users,
+  X,
 } from 'lucide-react-native';
 
-import { api, type Session } from './api';
+import { api, ApiError, type Session } from './api';
+import { AdminOperators } from './AdminOperators';
 import type { Locale } from './i18n';
+import { useLiveRevision } from './live';
 import { colors, type T } from './theme';
 
-type Role = 'admin' | 'customer' | 'professional';
+type Role = 'admin' | 'customer' | 'professional' | 'operator';
 type AccountStatus = 'pending' | 'approved' | 'rejected' | 'blocked';
 type PaymentStatus = 'pending' | 'approved' | 'rejected';
 type ReportStatus = 'open' | 'resolved' | 'dismissed';
@@ -102,9 +106,12 @@ type Dashboard = {
   payments: PaymentRecord[];
   reviews: ReviewRecord[];
   audit: AuditRecord[];
+  counts?: { pendingRegistrations: number; openComplaints: number; pendingUpgrades: number };
 };
-type Section = 'approvals' | 'users' | 'complaints' | 'payments' | 'reviews' | 'audit';
-type Entity = Exclude<Section, 'approvals' | 'audit'>;
+type Section = 'approvals' | 'users' | 'complaints' | 'payments' | 'reviews' | 'audit' | 'operators';
+type Entity = Exclude<Section, 'approvals' | 'audit' | 'operators'>;
+type Incoming = { approvals: number; complaints: number };
+const noIncoming: Incoming = { approvals: 0, complaints: 0 };
 type Decision = {
   entity: Entity;
   id: string;
@@ -127,6 +134,7 @@ const sections = [
   { id: 'complaints', label: 'adminComplaints', Icon: Flag },
   { id: 'payments', label: 'adminPackages', Icon: CreditCard },
   { id: 'reviews', label: 'adminReviews', Icon: Star },
+  { id: 'operators', label: 'adminOperators', Icon: ShieldCheck },
   { id: 'audit', label: 'adminAudit', Icon: ClipboardList },
 ] as const;
 
@@ -134,6 +142,7 @@ const roleLabels: Record<Role, string> = {
   admin: 'adminRoleAdmin',
   customer: 'adminRoleCustomer',
   professional: 'adminRoleProfessional',
+  operator: 'adminRoleOperator',
 };
 const statusLabels: Record<Status, string> = {
   approved: 'adminStatusApproved',
@@ -156,6 +165,9 @@ const targetLabels: Record<string, string> = {
   payment: 'adminPackages',
   report: 'adminComplaints',
   package: 'adminPackages',
+  operator: 'adminRoleOperator',
+  conversation: 'adminConversation',
+  message: 'adminMessage',
 };
 
 const auditLabels: Record<string, string> = {
@@ -169,6 +181,13 @@ const auditLabels: Record<string, string> = {
   'package.rejected': 'adminReject',
   'review.published': 'adminRestore',
   'review.hidden': 'adminHide',
+  'operator.created': 'adminOperatorAuditCreated',
+  'operator.permissions_changed': 'adminOperatorAuditUpdated',
+  'operator.disabled': 'adminOperatorAuditDisabled',
+  'operator.enabled': 'adminOperatorAuditEnabled',
+  'operator.removed': 'adminOperatorAuditRevoked',
+  'registration.view': 'adminOperatorAuditViewRegistrations',
+  'complaints.view': 'adminOperatorAuditViewComplaints',
 };
 
 function formatDate(value: string, locale: Locale) {
@@ -249,8 +268,22 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
   const { width } = useWindowDimensions();
   const compact = width < 760;
   const dashboardLayout = width >= 1024;
+  const liveRevision = useLiveRevision('admin');
+  const previousRevision = useRef(liveRevision);
+  const request = useRef<AbortController | null>(null);
+  const seen = useRef<Set<string> | null>(null);
+  const fullAccess = session.user.role === 'admin';
+  const permissions = session.user.permissions ?? [];
+  const scope = session.user.role + ':' + permissions.join(',');
+  const canDecideRegistrations = fullAccess || permissions.includes('registration.decide');
+  const canDecideComplaints = fullAccess || permissions.includes('complaints.decide');
+  const allowedSections = sections.filter(({ id }) => fullAccess
+    || (id === 'approvals' && permissions.includes('registration.view'))
+    || (id === 'complaints' && permissions.includes('complaints.view')));
   const [data, setData] = useState<Dashboard | null>(null);
-  const [section, setSection] = useState<Section>('approvals');
+  const [selectedSection, setSection] = useState<Section>('approvals');
+  const activeSection = allowedSections.find(item => item.id === selectedSection) ?? allowedSections[0];
+  const section = activeSection?.id;
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
   const [userSearch, setUserSearch] = useState('');
@@ -262,26 +295,70 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
   const [actionError, setActionError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState('');
+  const [incoming, setIncoming] = useState<Incoming>(noIncoming);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    setLoadFailed(false);
+  const load = useCallback(async (quiet = false) => {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    if (!quiet) {
+      setLoading(true);
+      setLoadFailed(false);
+    }
     try {
-      setData(await api<Dashboard>('/admin/dashboard', { token: session.token, signal }));
-    } catch {
-      if (!signal?.aborted) setLoadFailed(true);
+      const next = await api<Dashboard>('/admin/dashboard', { token: session.token, signal: controller.signal });
+      if (controller.signal.aborted) return;
+      const known = seen.current;
+      if (known) {
+        const approvals = next.users.filter(user => user.status === 'pending' && !known.has('user:' + user.id)).length;
+        const complaints = next.complaints.filter(report => report.status === 'open' && !known.has('report:' + report.id)).length;
+        if (approvals || complaints) {
+          setIncoming(current => ({ approvals: current.approvals + approvals, complaints: current.complaints + complaints }));
+        }
+      }
+      const knownIds = known ?? new Set<string>();
+      next.users.forEach(user => knownIds.add('user:' + user.id));
+      next.complaints.forEach(report => knownIds.add('report:' + report.id));
+      seen.current = knownIds;
+      setData(next);
+      setLoadFailed(false);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const refused = error instanceof ApiError && [401, 403].includes(error.status);
+      if (refused) {
+        setData(null);
+        setIncoming(noIncoming);
+        setDecision(null);
+      }
+      if (refused || !quiet || !seen.current) setLoadFailed(true);
     } finally {
-      if (!signal?.aborted) setLoading(false);
+      if (request.current === controller && !controller.signal.aborted) setLoading(false);
     }
   }, [session.token]);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    return () => controller.abort();
-  }, [load]);
+    seen.current = null;
+    setData(null);
+    setDecision(null);
+    setIncoming(noIncoming);
+    void load();
+    return () => request.current?.abort();
+  }, [load, scope]);
+
+  useEffect(() => {
+    if (previousRevision.current === liveRevision) return;
+    const timer = setTimeout(() => {
+      previousRevision.current = liveRevision;
+      void load(true);
+    }, 130);
+    return () => clearTimeout(timer);
+  }, [liveRevision, load]);
 
   const chooseSection = (value: Section) => {
+    if (value === 'approvals' || value === 'complaints') {
+      setIncoming(current => ({ ...current, [value]: 0 }));
+    }
+    if (value === section) return;
     setSection(value);
     setDecision(null);
     setExpandedUser(null);
@@ -312,18 +389,21 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
       });
       setDecision(null);
       setNotice('adminDecisionSaved');
-      await load();
-    } catch {
-      setActionError('adminActionFailed');
+      await load(true);
+    } catch (error) {
+      const errorLabels: Record<string, string> = {
+        invalid_transition: 'adminInvalidTransition', account_unverified: 'adminAccountUnverified',
+      };
+      setActionError(error instanceof ApiError ? errorLabels[error.code] ?? 'adminActionFailed' : 'adminActionFailed');
     } finally {
       setSaving(false);
     }
   };
 
-  const pendingAccounts = data?.users.filter(user => user.status === 'pending').length ?? 0;
-  const openComplaints = data?.complaints.filter(complaint => complaint.status === 'open').length ?? 0;
-  const pendingUpgrades = data?.payments.filter(payment => payment.status === 'pending').length ?? 0;
-  const sectionCounts: Record<Section, number> = {
+  const pendingAccounts = data?.counts?.pendingRegistrations ?? data?.users.filter(user => user.status === 'pending').length ?? 0;
+  const openComplaints = data?.counts?.openComplaints ?? data?.complaints.filter(complaint => complaint.status === 'open').length ?? 0;
+  const pendingUpgrades = data?.counts?.pendingUpgrades ?? data?.payments.filter(payment => payment.status === 'pending').length ?? 0;
+  const sectionCounts: Partial<Record<Section, number>> = {
     approvals: pendingAccounts,
     users: data?.users.length ?? 0,
     complaints: openComplaints,
@@ -331,7 +411,6 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     reviews: data?.reviews.length ?? 0,
     audit: data?.audit.length ?? 0,
   };
-  const activeSection = sections.find(item => item.id === section) ?? sections[0];
   const search = userSearch.trim().toLocaleLowerCase(locale);
   const visibleUsers = data?.users.filter(user => {
     if (section === 'approvals') return user.status === 'pending';
@@ -409,7 +488,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         {user.status === 'pending' && !user.verified && (
           <Text style={styles.warning}>{t('adminUnverified')}</Text>
         )}
-        <Pressable
+        {fullAccess && <Pressable
           accessibilityRole="button"
           accessibilityState={{ expanded }}
           onPress={() => setExpandedUser(expanded ? null : user.id)}
@@ -417,8 +496,8 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         >
           {expanded ? <ChevronDown size={16} color={colors.primary} /> : <ChevronRight size={16} color={colors.primary} />}
           <Text style={styles.inlineLinkText}>{t(expanded ? 'adminCollapse' : 'adminExpand')}</Text>
-        </Pressable>
-        {expanded && (
+        </Pressable>}
+        {fullAccess && expanded && (
           <View style={styles.details}>
             <Text style={styles.body}>{t(user.verified ? 'adminVerified' : 'adminUnverified')}</Text>
             {user.email || user.phone
@@ -440,19 +519,19 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
             )}
           </View>
         )}
-        {user.role !== 'admin' && (
+        {canDecideRegistrations && user.role !== 'admin' && user.role !== 'operator' && (
           <View style={styles.actions}>
             {user.status === 'pending' && user.verified && action({ entity, id: user.id, status: 'approved', label: 'adminApprove' }, true)}
             {user.status === 'pending' && action({
               entity, id: user.id, status: 'rejected', label: 'adminReject', reasonRequired: true,
             })}
-            {user.status !== 'blocked' && action({
+            {fullAccess && user.status !== 'blocked' && action({
               entity, id: user.id, status: 'blocked', label: 'adminBlock', reasonRequired: true, destructive: true,
             })}
-            {user.status === 'blocked' && action({ entity, id: user.id, status: 'approved', label: 'adminUnblock' }, true)}
+            {fullAccess && user.status === 'blocked' && action({ entity, id: user.id, status: 'approved', label: 'adminUnblock' }, true)}
           </View>
         )}
-        {decisionForm(entity, user.id)}
+        {canDecideRegistrations && decisionForm(entity, user.id)}
       </View>
     );
   };
@@ -473,20 +552,20 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
           <Pill status={complaint.status} t={t} />
         </View>
         <Text selectable style={styles.body}>{complaint.reason}</Text>
-        <Text style={styles.recordMeta}>{complaint.reporterName || t('adminGuest')}</Text>
+        {fullAccess && <Text style={styles.recordMeta}>{complaint.reporterName || t('adminGuest')}</Text>}
         <Detail label={t('adminReason')} value={complaint.resolution} />
         <View style={styles.actions}>
           {profileId && onProfile && (
             <Button label={t('adminViewProfile')} onPress={() => onProfile(profileId)} />
           )}
-          {complaint.status === 'open' && action({
+          {canDecideComplaints && complaint.status === 'open' && action({
             entity, id: complaint.id, status: 'resolved', label: 'adminResolve', reasonRequired: true,
           }, true)}
-          {complaint.status === 'open' && action({
+          {canDecideComplaints && complaint.status === 'open' && action({
             entity, id: complaint.id, status: 'dismissed', label: 'adminDismiss', reasonRequired: true,
           })}
         </View>
-        {decisionForm(entity, complaint.id)}
+        {canDecideComplaints && decisionForm(entity, complaint.id)}
       </View>
     );
   };
@@ -562,7 +641,7 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     </View>
   );
 
-  const sectionRecords = {
+  const sectionRecords = section && section !== 'operators' && {
     approvals: { count: visibleUsers.length, render: () => visibleUsers.map(renderUser), empty: 'adminEmptyApprovals' },
     users: { count: visibleUsers.length, render: () => visibleUsers.map(renderUser), empty: 'adminNoRecords' },
     complaints: { count: data?.complaints.length, render: () => data?.complaints.map(renderComplaint), empty: 'adminEmptyComplaints' },
@@ -571,12 +650,13 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
     audit: { count: data?.audit.length, render: () => data?.audit.map(renderAudit), empty: 'adminEmptyAudit' },
   }[section];
 
-  const navigation = sections.map(({ id, Icon, label }) => {
+  const navigation = allowedSections.map(({ id, Icon, label }) => {
     const selected = section === id;
+    const count = sectionCounts[id];
     return (
       <Pressable
         key={id}
-        accessibilityLabel={t('adminSectionLabel', { section: t(label), count: sectionCounts[id] })}
+        accessibilityLabel={count === undefined ? t(label) : t('adminSectionLabel', { section: t(label), count })}
         accessibilityRole="button"
         accessibilityState={{ selected }}
         disabled={saving}
@@ -585,10 +665,19 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
       >
         <Icon size={19} color={selected ? colors.primary : colors.muted} />
         <Text style={[styles.sectionLinkText, selected && styles.selectedText]}>{t(label)}</Text>
-        <Text style={[styles.navCount, selected && styles.selectedText]}>{sectionCounts[id]}</Text>
+        {count !== undefined && <Text style={[styles.navCount, selected && styles.selectedText]}>{count}</Text>}
       </Pressable>
     );
   });
+  const metrics = ([
+    { id: 'approvals', value: pendingAccounts, label: 'adminPendingAccounts', Icon: BadgeCheck },
+    { id: 'complaints', value: openComplaints, label: 'adminOpenComplaints', Icon: Flag },
+    { id: 'payments', value: pendingUpgrades, label: 'adminPendingUpgrades', Icon: CreditCard },
+  ] as const).filter(({ id }) => allowedSections.some(item => item.id === id));
+  const incomingAlerts = ([
+    { id: 'approvals', label: 'adminIncomingRegistrations' },
+    { id: 'complaints', label: 'adminIncomingComplaints' },
+  ] as const).filter(({ id }) => incoming[id] > 0 && allowedSections.some(item => item.id === id));
 
   return (
     <ScrollView
@@ -600,9 +689,9 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         <View style={styles.flex}>
           <View style={styles.titleLine}>
             <View style={styles.headingIcon}><ShieldCheck size={23} color={colors.primary} /></View>
-            <Text accessibilityRole="header" style={styles.title}>{t('adminTitle')}</Text>
+            <Text accessibilityRole="header" style={styles.title}>{t(fullAccess ? 'adminTitle' : 'adminOperatorTitle')}</Text>
           </View>
-          <Text style={styles.subtitle}>{t('adminSubtitle')}</Text>
+          <Text style={styles.subtitle}>{t(fullAccess ? 'adminSubtitle' : 'adminOperatorSubtitle')}</Text>
         </View>
         <View style={styles.headingActions}>
           <Pressable
@@ -621,13 +710,9 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         </View>
       </View>
 
-      {data && (
+      {data && metrics.length > 0 && (
         <View style={styles.metrics}>
-          {([
-            { id: 'approvals', value: pendingAccounts, label: 'adminPendingAccounts', Icon: BadgeCheck },
-            { id: 'complaints', value: openComplaints, label: 'adminOpenComplaints', Icon: Flag },
-            { id: 'payments', value: pendingUpgrades, label: 'adminPendingUpgrades', Icon: CreditCard },
-          ] as const).map(({ id, value, label, Icon }) => (
+          {metrics.map(({ id, value, label, Icon }) => (
             <Pressable
               accessibilityRole="button"
               disabled={saving}
@@ -645,7 +730,25 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
         </View>
       )}
 
-      <View style={[styles.layout, dashboardLayout && styles.layoutWide]}>
+      {incomingAlerts.length > 0 && (
+        <View style={styles.incoming} accessibilityLiveRegion="polite">
+          <Bell size={19} color={colors.primary} />
+          <View style={[styles.flex, styles.incomingLinks]}>
+            {incomingAlerts.map(({ id, label }) => (
+              <Pressable key={id} accessibilityRole="button" onPress={() => chooseSection(id)} style={styles.incomingLink} disabled={saving}>
+                <Text style={styles.inlineLinkText}>{t(label, { count: incoming[id] })}</Text>
+              </Pressable>
+            ))}
+          </View>
+          <Pressable accessibilityRole="button" accessibilityLabel={t('adminDismissNotice')} onPress={() => setIncoming(noIncoming)} style={styles.dismissIncoming}>
+            <X size={17} color={colors.primary} />
+          </Pressable>
+        </View>
+      )}
+
+      {!activeSection ? (
+        <View style={styles.blank}><Text style={styles.recordMeta}>{t('adminNoQueues')}</Text></View>
+      ) : <View style={[styles.layout, dashboardLayout && styles.layoutWide]}>
         {dashboardLayout ? (
           <View accessibilityLabel={t('adminSectionNav')} style={styles.sidebar}>{navigation}</View>
         ) : (
@@ -658,6 +761,8 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
           <View style={styles.contentHeader}>
             <Text accessibilityRole="header" style={styles.sectionTitle}>{t(activeSection.label)}</Text>
           </View>
+
+          {section === 'operators' && fullAccess && <AdminOperators token={session.token} t={t} liveRevision={liveRevision} />}
 
           {section === 'users' && data && (
             <View style={styles.filters}>
@@ -695,26 +800,26 @@ export function Admin({ session, t, locale, onLogout, onProfile }: AdminProps) {
             </View>
           )}
 
-          {loadFailed && (
+          {section !== 'operators' && loadFailed && (
             <View accessibilityRole="alert" style={styles.blank}>
               <Text style={styles.failure}>{t('adminLoadFailed')}</Text>
               <Button label={t('adminRefresh')} disabled={loading} onPress={() => void load()} />
             </View>
           )}
 
-          {loading && !data && (
+          {section !== 'operators' && loading && !data && (
             <View style={styles.blank}>
               <ActivityIndicator color={colors.primary} />
               <Text style={styles.recordMeta}>{t('adminLoading')}</Text>
             </View>
           )}
 
-          {data && (sectionRecords.count
+          {data && sectionRecords && (sectionRecords.count
             ? sectionRecords.render()
             : <View style={styles.blank}><Text style={styles.recordMeta}>{t(sectionRecords.empty)}</Text></View>
           )}
         </View>
-      </View>
+      </View>}
     </ScrollView>
   );
 }
@@ -740,6 +845,10 @@ const styles = StyleSheet.create({
   metricIcon: { alignItems: 'center', justifyContent: 'center', width: 36, height: 36, borderRadius: 10, backgroundColor: colors.blueTint },
   metricValue: { color: colors.ink, fontSize: 22, fontWeight: '800' },
   metricLabel: { color: colors.muted, fontSize: 12, lineHeight: 17 },
+  incoming: { minHeight: 52, flexDirection: 'row', alignItems: 'center', gap: 10, paddingHorizontal: 12, borderRadius: 11, backgroundColor: colors.blueTint },
+  incomingLinks: { flexDirection: 'row', flexWrap: 'wrap', columnGap: 15 },
+  incomingLink: { paddingVertical: 8, minHeight: 40, justifyContent: 'center' },
+  dismissIncoming: { width: 42, height: 42, alignItems: 'center', justifyContent: 'center', borderRadius: 9 },
   layout: { flexDirection: 'column', gap: 14 },
   layoutWide: { flexDirection: 'row', alignItems: 'flex-start', gap: 20 },
   sidebar: { width: 222, padding: 9, gap: 4, borderRadius: 16, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line },

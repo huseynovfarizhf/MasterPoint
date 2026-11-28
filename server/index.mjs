@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { openDatabase, transaction } from './db.mjs';
 import { createRateLimiter, setupAuth, verifyPassword } from './auth.mjs';
 import { features, getProjects, getReviews } from './features.mjs';
+import { createNotifications } from './notifications.mjs';
 import { serveStatic } from './static.mjs';
 import { communityRulesHeader, communityRulesVersion, isCommunitySubmission } from '../shared/community.ts';
 
@@ -14,6 +15,7 @@ const dataDir = resolve(process.env.USTATAP_DATA_DIR ?? 'data');
 const file = process.env.USTATAP_DB_PATH ?? resolve(dataDir, production ? 'ustatap.sqlite' : 'development.sqlite');
 const db = openDatabase(file);
 const auth = await setupAuth(db);
+const notifications = createNotifications(db);
 const rate = createRateLimiter();
 const allowedOrigins = new Set((process.env.USTATAP_CORS_ORIGINS ?? '').split(',').map(origin => origin.trim()).filter(Boolean));
 const pageSize = 12;
@@ -23,7 +25,7 @@ const presenceLifetime = Number.isSafeInteger(configuredPresenceLifetime) &&
   ? configuredPresenceLifetime : 45_000;
 const streams = new Set();
 const connections = new Map();
-const profileIds = new Map();
+const publishedPresence = new Map();
 
 class ApiError extends Error {
   constructor(status, code, params) {
@@ -106,13 +108,24 @@ function requireApproved(ctx, roles) {
 
 function connected(userId) {
   const now = Date.now();
-  return [...connections.values()].some(connection => connection.userId === userId && connection.expiresAt > now);
+  return [...connections.values()].some(connection => {
+    if (connection.userId !== userId || connection.expiresAt <= now) return false;
+    const user = auth.findSession(connection.digest);
+    return user?.status === 'approved' && user.verified;
+  });
+}
+
+function selfPresence(userId, manual) {
+  const online = connected(userId);
+  const availability = manual ?? db.prepare('SELECT availability FROM professionals WHERE user_id = ?').get(userId)?.availability;
+  const state = auth.activity?.status(userId, online) ?? (online ? 'online' : 'offline');
+  return { online, effectiveAvailability: state === 'online' ? availability || 'online' : state };
 }
 
 function getPublicProfessionalId(userId) {
   return db.prepare(`
-    SELECT p.id FROM professionals p JOIN users u ON u.id = p.user_id
-    WHERE p.user_id = ? AND u.status = 'approved' AND u.verified = 1
+    SELECT p.id FROM professionals p JOIN users u ON u.id = p.user_id JOIN categories c ON c.id = p.category_id
+    WHERE p.user_id = ? AND u.status = 'approved' AND u.verified = 1 AND c.active = 1
   `).get(userId)?.id;
 }
 
@@ -129,32 +142,46 @@ function emitPublic(event, payload) {
   for (const stream of streams) sendEvent(stream, event, payload);
 }
 
-function notifyPresence(userId, online) {
-  const old = profileIds.get(userId);
-  const id = online ? getPublicProfessionalId(userId) : old ?? getPublicProfessionalId(userId);
-  if (online && id) profileIds.set(userId, id);
-  if (!online) profileIds.delete(userId);
-  if (id) emitPublic('presence', { professionalId: id, online });
+function activityChanged(userId) {
+  const previous = publishedPresence.get(userId);
+  const { online, effectiveAvailability } = selfPresence(userId);
+  const professionalId = online ? getPublicProfessionalId(userId) : undefined;
+  if (!previous && !online) return;
+  if (online) publishedPresence.set(userId, { professionalId, online, effectiveAvailability });
+  else publishedPresence.delete(userId);
+  if (previous?.online === online && previous.effectiveAvailability === effectiveAvailability &&
+      previous.professionalId === professionalId) return;
+
+  const publicId = professionalId ?? previous?.professionalId;
+  // Keep the public event limited to discovery data. The updated profile provides the effective state.
+  if (publicId) emitPublic('presence', { professionalId: publicId, online: Boolean(professionalId) });
+  else if ((previous?.effectiveAvailability ?? 'offline') === effectiveAvailability) return;
+  const audience = new Set([...streams].map(stream => stream.userId).filter(id => id && id !== userId));
+  if (!audience.size) return;
+  for (const row of participantChats(userId)) {
+    const other = row.customer_id === userId ? row.professional_user_id : row.customer_id;
+    if (audience.has(other)) emitChat(row, 'presence', { only: other });
+  }
 }
 
 function removeConnection(key) {
   const removed = connections.get(key);
   if (!removed) return;
   connections.delete(key);
-  if (![...connections.values()].some(connection => connection.userId === removed.userId)) notifyPresence(removed.userId, false);
+  activityChanged(removed.userId);
 }
 
 function touchConnection(key, userId, digest, expiresAt) {
-  const before = connected(userId);
   connections.set(key, { userId, digest, expiresAt });
-  if (!before) notifyPresence(userId, true);
+  activityChanged(userId);
 }
 
 function revalidateStreams() {
   for (const stream of streams) {
     if (!stream.digest) continue;
-    const user = auth.findSession(stream.digest);
+    const { user, idleExpired } = auth.lookupSession(stream.digest);
     if (user?.status === 'approved' && user.verified) continue;
+    sendEvent(stream, 'session', { reason: idleExpired ? 'expired' : user ? 'changed' : 'revoked' });
     streams.delete(stream);
     removeConnection(stream.connectionId);
     stream.response.end();
@@ -163,6 +190,7 @@ function revalidateStreams() {
     const user = auth.findSession(connection.digest);
     if (connection.expiresAt <= Date.now() || user?.status !== 'approved' || !user.verified) removeConnection(key);
   }
+  for (const userId of publishedPresence.keys()) activityChanged(userId);
 }
 
 function startEvents(ctx) {
@@ -183,7 +211,7 @@ function startEvents(ctx) {
     removeConnection(connectionId);
   });
   sendEvent(stream, 'ready', { connectionId });
-  if (user) touchConnection(connectionId, user.id, ctx.digest, Infinity);
+  if (user && ['customer', 'professional'].includes(user.role)) touchConnection(connectionId, user.id, ctx.digest, Infinity);
 }
 
 setInterval(() => {
@@ -196,7 +224,7 @@ setInterval(() => {
 
 function profileChanged(id) {
   const row = db.prepare('SELECT user_id FROM professionals WHERE id = ?').get(id);
-  if (row && connected(row.user_id) && getPublicProfessionalId(row.user_id)) profileIds.set(row.user_id, id);
+  if (row) activityChanged(row.user_id);
   emitPublic('profile', { professionalId: id });
 }
 
@@ -253,7 +281,7 @@ function profileDTO(row, { includePrivate = false, detail = false } = {}) {
     bio: row.bio,
     price: row.price_amount,
     availability: row.availability,
-    online: connected(row.user_id),
+    ...selfPresence(row.user_id, row.availability),
     rating: row.rating,
     reviewCount: row.review_count,
     avatar: row.avatar,
@@ -300,25 +328,50 @@ function discover(params) {
 }
 
 const chatSelect = `
-  SELECT c.*, p.user_id AS professional_user_id, u.name AS customer_name, v.name AS professional_name
+  SELECT c.*, p.user_id AS professional_user_id, p.availability AS professional_availability,
+    u.name AS customer_name, v.name AS professional_name
   FROM conversations c JOIN professionals p ON p.id = c.professional_id
   JOIN users u ON u.id = c.customer_id JOIN users v ON v.id = p.user_id
 `;
 const approvedParticipants = "u.status = 'approved' AND u.verified = 1 AND v.status = 'approved' AND v.verified = 1";
 const membership = '(c.customer_id = ? OR p.user_id = ?)';
+const pendingRegistrations = db.prepare(`
+  SELECT COUNT(*) AS count FROM users WHERE role IN ('customer', 'professional') AND status = 'pending' AND verified = 1
+`);
+db.exec('CREATE INDEX IF NOT EXISTS unread_messages_by_conversation ON messages(conversation_id) WHERE read_at IS NULL');
+const unreadCount = db.prepare(`
+  SELECT COUNT(*) AS count FROM conversations c JOIN professionals p ON p.id = c.professional_id
+  JOIN users u ON u.id = c.customer_id JOIN users v ON v.id = p.user_id
+  JOIN messages m ON m.conversation_id = c.id
+  WHERE ${membership} AND ${approvedParticipants} AND m.sender_id != ? AND m.read_at IS NULL
+`);
 
 function getChat(id, userId) {
   return db.prepare(chatSelect + ' WHERE c.id = ? AND ' + membership + ' AND ' + approvedParticipants).get(id, userId, userId);
 }
 
+function participantChats(userId, approvedOnly = true) {
+  const condition = approvedOnly ? ' AND ' + approvedParticipants : '';
+  return db.prepare(chatSelect + ' WHERE ' + membership + condition).all(userId, userId);
+}
+
+function unreadTotal(userId) {
+  return unreadCount.get(userId, userId, userId).count;
+}
+
 function chatParticipants(row, userId) {
   const customer = row.customer_id === userId;
+  const other = customer ? row.professional_user_id : row.customer_id;
+  const availability = customer ? row.professional_availability : null;
+  const presence = selfPresence(other, availability);
   return {
     id: row.id,
     name: customer ? row.professional_name : row.customer_name,
-    participantId: customer ? row.professional_user_id : row.customer_id,
+    participantId: other,
     professionalId: row.professional_id,
-    online: connected(customer ? row.professional_user_id : row.customer_id),
+    availability,
+    ...presence,
+    online: customer ? presence.online : presence.online && presence.effectiveAvailability !== 'offline',
     updatedAt: row.updated_at,
   };
 }
@@ -332,12 +385,49 @@ function messageDTO(row) {
   return { id: row.id, senderId: row.sender_id, body: row.body, createdAt: row.created_at, readAt: row.read_at };
 }
 
-function emitChat(row) {
+function emitChat(row, reason, { senderId, only } = {}) {
+  if (!row) return;
+  const totals = new Map();
   for (const stream of streams) {
+    if (!stream.userId || (only && only !== stream.userId)) continue;
     if (stream.userId !== row.professional_user_id && stream.userId !== row.customer_id) continue;
     const user = auth.findSession(stream.digest);
-    if (user?.status === 'approved' && user.verified) sendEvent(stream, 'chat', { conversationId: row.id });
+    if (user?.status !== 'approved' || !user.verified || !['customer', 'professional'].includes(user.role)) continue;
+    if (!totals.has(user.id)) totals.set(user.id, unreadTotal(user.id));
+    sendEvent(stream, 'chat', {
+      conversationId: row.id, reason, unreadTotal: totals.get(user.id),
+      ...(reason === 'message' && senderId !== user.id ? { incoming: true } : {}),
+    });
   }
+}
+
+function registrationChanged(reason = 'changed') {
+  const pendingCount = pendingRegistrations.get().count;
+  for (const stream of streams) {
+    if (!stream.digest) continue;
+    const user = auth.findSession(stream.digest);
+    if (user?.status !== 'approved' || !user.verified) continue;
+    if (user.role === 'admin' || (user.role === 'operator' && user.permissions?.includes('registration.view'))) {
+      sendEvent(stream, 'registrations', { reason, pendingCount });
+    }
+  }
+}
+
+function userChanged(userId) {
+  for (const stream of streams) {
+    if (stream.userId === userId) sendEvent(stream, 'session', { reason: 'changed' });
+  }
+  revalidateStreams();
+  for (const row of participantChats(userId, false)) emitChat(row, 'membership');
+}
+
+function markRead(id, userId, messageIds) {
+  const mark = db.prepare(`
+    UPDATE messages SET read_at = ? WHERE id = ? AND conversation_id = ? AND sender_id != ? AND read_at IS NULL
+  `);
+  const readAt = new Date().toISOString();
+  const updated = transaction(db, () => messageIds.filter(messageId => mark.run(readAt, messageId, id, userId).changes));
+  return { readAt, updated: new Set(updated) };
 }
 
 function listChats(userId) {
@@ -374,7 +464,7 @@ async function createChat(ctx) {
     return db.prepare('SELECT id FROM conversations WHERE customer_id = ? AND professional_id = ?')
       .get(user.id, professionalId).id;
   });
-  emitChat(getChat(id, user.id));
+  emitChat(getChat(id, user.id), 'created');
   ctx.send(200, { id });
 }
 
@@ -392,18 +482,11 @@ async function chatRoute(ctx, id, action) {
       ORDER BY created_at DESC, rowid DESC LIMIT 201
     `).all(id, ...(cursor ? [cursor.created_at, cursor.rowid] : []));
     const visible = messages.slice(0, 200);
-    const mark = db.prepare('UPDATE messages SET read_at = ? WHERE id = ? AND sender_id != ? AND read_at IS NULL');
-    const readAt = new Date().toISOString();
-    let changed = false;
-    transaction(db, () => {
-      for (const msg of visible) {
-        if (mark.run(readAt, msg.id, user.id).changes) {
-          msg.read_at = readAt;
-          changed = true;
-        }
-      }
-    });
-    if (changed) emitChat(row);
+    if (ctx.url.searchParams.get('markRead') !== '0') {
+      const { readAt, updated } = markRead(id, user.id, visible.map(msg => msg.id));
+      for (const msg of visible) if (updated.has(msg.id)) msg.read_at = readAt;
+      if (updated.size) emitChat(row, 'read');
+    }
     ctx.send(200, { ...chatParticipants(row, user.id), ...blockStatus(row, user.id),
       messages: visible.reverse().map(messageDTO), hasMore: messages.length > 200 });
   } else if (!action && method === 'POST') {
@@ -421,14 +504,30 @@ async function chatRoute(ctx, id, action) {
       db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, id);
       return db.prepare('SELECT * FROM messages WHERE id = ?').get(messageId);
     });
-    emitChat(row);
+    emitChat(row, 'message', { senderId: user.id });
+    const recipientId = row.customer_id === user.id ? row.professional_user_id : row.customer_id;
+    notifications.message(recipientId, id, () => {
+      const current = getChat(id, recipientId);
+      return current && !blockStatus(current, recipientId).blocked;
+    });
     ctx.send(201, messageDTO(message));
+  } else if (action === 'read' && method === 'POST') {
+    rate(ctx, 'read:' + user.id, 120, 60_000);
+    const { messageIds } = await ctx.readJson();
+    requireApproved(ctx, ['customer', 'professional']);
+    if (!getChat(id, user.id)) fail(404, 'not_found');
+    if (!Array.isArray(messageIds) || messageIds.length > 200 || !messageIds.every(idValue)) {
+      fail(400, 'invalid_input', { field: 'messageIds' });
+    }
+    const { updated } = markRead(id, user.id, messageIds);
+    if (updated.size) emitChat(row, 'read');
+    ctx.send(200, { total: unreadTotal(user.id) });
   } else if (action === 'block' && ['POST', 'DELETE'].includes(method)) {
     if (method === 'POST') {
       db.prepare('INSERT OR IGNORE INTO conversation_blocks (conversation_id, user_id, created_at) VALUES (?, ?, ?)')
         .run(id, user.id, new Date().toISOString());
     } else db.prepare('DELETE FROM conversation_blocks WHERE conversation_id = ? AND user_id = ?').run(id, user.id);
-    emitChat(row);
+    emitChat(row, 'block');
     ctx.send(200, blockStatus(row, user.id));
   } else if (action === 'report' && method === 'POST') {
     rate(ctx, 'chat-report:' + user.id, 8, 600_000);
@@ -476,17 +575,37 @@ async function api(ctx) {
     requireApproved(ctx, ['customer', 'professional']);
     if (!idValue(connectionId)) fail(400, 'invalid_input', { field: 'connectionId' });
     const key = ctx.digest + ':' + connectionId;
-    if (method === 'POST') touchConnection(key, user.id, ctx.digest, Date.now() + presenceLifetime);
-    else removeConnection(key);
-    ctx.send(200, { online: connected(user.id) });
+    if (method === 'POST') {
+      if (!connections.has(key) &&
+          [...connections.values()].filter(connection => connection.userId === user.id).length >= 24) {
+        fail(429, 'rate_limited');
+      }
+      touchConnection(key, user.id, ctx.digest, Date.now() + presenceLifetime);
+    } else removeConnection(key);
+    ctx.send(200, selfPresence(user.id));
+  } else if (path === '/api/push/status' && method === 'GET') {
+    requireApproved(ctx, ['customer', 'professional']);
+    ctx.send(200, { enabled: notifications.enabled });
+  } else if (path === '/api/chat/unread' && method === 'GET') {
+    const user = requireApproved(ctx, ['customer', 'professional']);
+    ctx.send(200, { total: unreadTotal(user.id) });
   } else if (path === '/api/chat' && method === 'GET') {
     const user = requireApproved(ctx, ['customer', 'professional']);
     ctx.send(200, listChats(user.id));
   } else if (path === '/api/chat' && method === 'POST') await createChat(ctx);
   else {
     const profile = /^\/api\/professionals\/([a-zA-Z0-9_-]{1,80})(\/contact)?$/.exec(path);
-    const chat = /^\/api\/chat\/([a-zA-Z0-9_-]{1,80})(?:\/(block|report))?$/.exec(path);
-    if (profile && method === 'GET') {
+    const chat = /^\/api\/chat\/([a-zA-Z0-9_-]{1,80})(?:\/(block|report|read))?$/.exec(path);
+    const device = /^\/api\/push\/devices\/([a-zA-Z0-9_-]{16,80})$/.exec(path);
+    if (device && ['PUT', 'DELETE'].includes(method)) {
+      const user = requireApproved(ctx, ['customer', 'professional']);
+      rate(ctx, 'push-device:' + user.id, 30, 60_000);
+      if (method === 'PUT') {
+        const options = await ctx.readJson(4096);
+        notifications.register(ctx, device[1], requireApproved(ctx, ['customer', 'professional']), options);
+      } else notifications.unregister(user.id, device[1]);
+      ctx.send(200, { ok: true });
+    } else if (profile && method === 'GET') {
       const user = profile[2] ? requireApproved(ctx, ['customer', 'professional']) : null;
       const own = user?.role === 'professional'
         && db.prepare('SELECT 1 FROM professionals WHERE id = ? AND user_id = ?').get(profile[1], user.id);
@@ -519,9 +638,11 @@ const server = createServer({ requestTimeout: 60_000, headersTimeout: 30_000 }, 
       return;
     }
     if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-      const { user, digest } = auth.authenticate(request.headers.authorization);
+      const { user, digest, idleExpired } = auth.authenticate(request.headers.authorization);
+      if (idleExpired) fail(401, 'session_expired');
       await api({
         request, response, url, user, digest, db, dataDir, fail, professional, profileChanged, revalidateStreams,
+        selfPresence, activityChanged, registrationChanged, userChanged,
         authenticated: !!user,
         address: request.socket.remoteAddress ?? 'unknown',
         readJson: limit => readJson(request, limit),

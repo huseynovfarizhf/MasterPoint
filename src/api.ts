@@ -3,14 +3,22 @@ import { Platform } from 'react-native';
 import { communityRulesHeader, communityRulesVersion, isCommunitySubmission } from '../shared/community';
 import { confirmCommunityRules } from './Terms';
 
+export type OperatorPermission = 'registration.view' | 'registration.decide' | 'complaints.view' | 'complaints.decide';
+
 export type User = {
   id: string;
   firstName: string;
   lastName: string;
-  role: 'customer' | 'professional' | 'admin';
+  role: 'customer' | 'professional' | 'admin' | 'operator';
   status: 'pending' | 'approved' | 'rejected' | 'blocked';
   identifier?: string;
   method?: 'email' | 'phone';
+  permissions?: OperatorPermission[];
+  visibility?: 'online' | 'offline';
+  online?: boolean;
+  effectiveAvailability?: Availability | 'offline';
+  activityAt?: number;
+  idleExpiresAt?: number;
 };
 
 export type Session = { token: string; user: User };
@@ -54,6 +62,7 @@ export type Professional = {
   bio: string;
   price: number | null;
   availability: Availability;
+  effectiveAvailability?: Availability | 'offline';
   online: boolean;
   rating: number | null;
   reviewCount: number;

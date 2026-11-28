@@ -12,6 +12,8 @@ npm run build:web
 npm run api
 ```
 
+In Windows PowerShell, type `npm.cmd` in place of `npm` if scripts are disabled.
+
 Open `http://localhost:8787`. The local API serves the exported web app and uses a persistent SQLite database under `data/`. Guest browsing works immediately. The default development database contains fictional profiles, completed projects and reviews. Portfolio and profile images in the demo are generated illustrations of fictional listings.
 
 | Demo role | Email | Password |
@@ -36,10 +38,12 @@ Replace the example with your computer's LAN address. Use a development build or
 
 - Browse and save professionals as a guest. Search by keyword or category, filter by city and its districts or villages, and sort by rating or price.
 - View project photos, leave guest ratings or comments, and report inappropriate profiles, projects or reviews.
-- After account verification and approval, customers can request the contact details a professional has provided and open a private chat. Chat includes reporting, blocking and persistent history. Manual availability and connection presence are shown independently.
-- Professionals manage their service profile, portfolio, availability, contact details and messages. A free portfolio has five project slots, with a maximum of five photos per project. The configured packages add two, five or seven slots after confirmation. The current model supports a single active upgrade.
-- Administrators approve verified registrations, moderate content and complaints, block or unblock accounts, and confirm package requests. Privileged changes are audited.
+- After account verification and approval, customers can request the contact details a professional has provided and open a private chat. Both roles receive live message notices and unread counts. Web chat opens in a floating window with minimize, maximize and close controls. Chat includes reporting, blocking and persistent history.
+- Professionals land on their own profile when they sign in. They manage their portfolio, availability, contact details and messages there. A free portfolio has five project slots, with a maximum of five photos per project. The configured packages add two, five or seven slots after confirmation. The current model supports a single active upgrade.
+- Administrators receive live alerts for verified registrations and can create operators with separate view and decision permissions for registrations and complaints. The audit log records operator queue access and decisions, plus changes to operator access.
 - Users can delete their account from the account screen. The hosted browser build also provides the `/account-deletion` entry point.
+
+Users can set their availability independently of their live connection. Customers can choose Online or Offline, and professionals can choose Available, Away or Busy. A connected account becomes Away after 15 minutes without activity unless the customer already selected Offline. Each session expires after two hours of inactivity. A separate device can remain signed in if it is active. Phone forms default to Azerbaijan (+994) and validate the number for the selected country.
 
 Commercial decisions use configurable defaults. Numeric service prices are presented as starting prices in AZN. Package prices are unset by default. The location catalog is a starter dataset. The app preserves the original language of user-written content.
 

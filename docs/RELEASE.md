@@ -20,6 +20,14 @@ The server binds to `0.0.0.0:8787` by default. Use `USTATAP_HOST` and `USTATAP_P
 
 The admin dashboard currently shows up to 250 recent records per section, prioritizing pending or open work. Plan for searchable history as moderation volume grows.
 
+## Live updates and mobile push
+
+Keep the authenticated SSE endpoint `/api/events` unbuffered at the HTTPS reverse proxy. Allow a long-lived connection and forward request authentication headers. Test browser chat, unread badges and the activity dashboard across separate accounts. The app retries a broken stream and refreshes visible data while reconnecting.
+
+Foreground message alerts and unread counters work with the live API. Desktop alerts are optional in a supported browser over HTTPS or localhost while the tab remains open. Native background push requires a linked EAS project, Apple APNs and Android FCM credentials, a signed build, and device notification permission. Set `USTATAP_EXPO_PUSH_ENABLED=1` on the API and permit HTTPS access to `exp.host`. If the Expo project requires push security, set `USTATAP_EXPO_ACCESS_TOKEN` in the server's secret manager. From the account page, enable device message notifications and test with two accounts on physical devices. The app uses generic lock-screen text and opens the authorized conversation when the recipient taps the notification.
+
+Administrators can grant operator view and decision permissions independently for registrations and complaints. Verify the change audit log and ensure the production login email provider can deliver staff verification codes.
+
 ## Portfolio upgrades and store billing
 
 Free accounts have five project slots. The web demo can exercise admin-confirmed upgrade requests. Native release builds hide the manual payment form. Extra portfolio capacity is a digital feature consumed in the app. Before public release, verify the production API also disables manual upgrades, or implement StoreKit and Google Play Billing with server-side purchase verification, restore and refund handling. Keep payment amounts unset until the owner confirms pricing. The manual confirmation flow records an external reference for admin review. [Apple in-app purchase rules](https://developer.apple.com/app-store/review/guidelines/#in-app-purchase) · [Google Play payments policy](https://support.google.com/googleplay/android-developer/answer/9858738)

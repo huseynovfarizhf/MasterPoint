@@ -1,15 +1,18 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, scrypt, timingSafeEqual } from 'node:crypto';
 import { promisify } from 'node:util';
+import { parsePhoneNumberWithError } from 'libphonenumber-js/max';
+import { createActivity } from './activity.mjs';
 import { seedDemo, transaction } from './db.mjs';
+import { staffIdentity } from './staff.mjs';
+import { isMobileType } from '../shared/phonePolicy.ts';
 
 const derive = promisify(scrypt);
-const sessionLifetime = 7 * 24 * 60 * 60 * 1000;
 const challengeLifetime = 10 * 60 * 1000;
 const demoPassword = 'UstaTapDemo2026!';
 const tokenPattern = /^[a-zA-Z0-9_-]{43}$/;
 const dummyPasswordHash = '00000000000000000000000000000000:' + '0'.repeat(128);
 
-export function normalizeIdentifier(input, method) {
+export function normalizeIdentifier(input, method, mobileOnly = false) {
   if (typeof input !== 'string' || input.length > 254) return null;
   const value = input.trim();
   const kind = method ?? (value.includes('@') ? 'email' : 'phone');
@@ -18,10 +21,12 @@ export function normalizeIdentifier(input, method) {
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
   }
   if (kind !== 'phone') return null;
-  let phone = value.replace(/[\s().-]/g, '');
-  if (/^0\d{9}$/.test(phone)) phone = '+994' + phone.slice(1);
-  else if (/^994\d{9}$/.test(phone)) phone = '+' + phone;
-  return /^\+[1-9]\d{7,14}$/.test(phone) ? phone : null;
+  try {
+    const phone = parsePhoneNumberWithError(value, { defaultCountry: 'AZ', extract: false });
+    return phone.isValid() && !phone.ext && (!mobileOnly || isMobileType(phone.getType())) ? phone.number : null;
+  } catch {
+    return null;
+  }
 }
 
 export function userDTO(user) {
@@ -34,6 +39,7 @@ export function userDTO(user) {
     verified: Boolean(user.verified),
     method: user.email ? 'email' : 'phone',
     identifier: user.email ?? user.phone,
+    ...(user.role === 'operator' ? { permissions: user.permissions } : {}),
   };
 }
 
@@ -78,29 +84,41 @@ function sessionDigest(token) {
   return createHash('sha256').update(token).digest('hex');
 }
 
-function startSession(db, user) {
-  const token = randomBytes(32).toString('base64url');
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(Date.now());
-  db.prepare('INSERT INTO sessions (digest, user_id, expires_at) VALUES (?, ?, ?)')
-    .run(sessionDigest(token), user.id, Date.now() + sessionLifetime);
-  return { token, user: userDTO(user) };
-}
-
 function findUser(db, identifier) {
   return identifier?.includes('@')
     ? db.prepare('SELECT * FROM users WHERE email = ?').get(identifier)
     : identifier && db.prepare('SELECT * FROM users WHERE phone = ?').get(identifier);
 }
 
-function findSession(db, digest) {
-  if (!digest) return null;
-  return db.prepare(`
-    SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id
-    WHERE sessions.digest = ? AND sessions.expires_at > ?
-  `).get(digest, Date.now()) ?? null;
-}
+export async function setupAuth(db, activityOptions) {
+  const activity = createActivity(db, activityOptions);
 
-export async function setupAuth(db) {
+  function lookup(digest) {
+    const entry = activity.lookup(digest);
+    return { ...entry, user: staffIdentity(db, entry.user) };
+  }
+
+  function accountDTO(user, info) {
+    const identified = staffIdentity(db, user);
+    return {
+      ...userDTO(identified),
+      ...info,
+      ...(identified.role === 'customer' ? { visibility: activity.read(identified.id).visibility } : {}),
+    };
+  }
+
+  function startSession(user) {
+    const token = randomBytes(32).toString('base64url');
+    const info = activity.addSession(sessionDigest(token), user.id);
+    return { token, user: accountDTO(user, info) };
+  }
+
+  function requireSession(ctx) {
+    const entry = lookup(ctx.digest);
+    if (!entry.user) ctx.fail(401, entry.idleExpired ? 'session_expired' : 'auth_required');
+    return entry;
+  }
+
   const production = process.env.NODE_ENV === 'production';
   const demo = !production && process.env.USTATAP_DEMO_MODE !== '0';
   if (!demo && db.prepare('SELECT 1 FROM demo_seed').get()) {
@@ -178,7 +196,7 @@ export async function setupAuth(db) {
   }
 
   async function register(ctx, input) {
-    const identifier = normalizeIdentifier(input.identifier, input.method);
+    const identifier = normalizeIdentifier(input.identifier, input.method, true);
     if (!identifier || !['email', 'phone'].includes(input.method)) ctx.fail(400, 'invalid_identifier');
     if (!['customer', 'professional'].includes(input.role)) ctx.fail(400, 'invalid_role');
     const firstName = name(ctx, input.firstName, 'firstName');
@@ -211,11 +229,13 @@ export async function setupAuth(db) {
     const purpose = !current.verified ? 'verify' : current.role === 'admin' && !demo ? 'login' : null;
     if (purpose) {
       const verification = await issueChallenge(ctx, current, purpose, { idempotent: !resend });
-      ctx.send(200, { token: null, user: userDTO(current), verificationRequired: true, ...verification });
+      ctx.send(200, { token: null, user: userDTO(staffIdentity(db, current)), verificationRequired: true, ...verification });
       return;
     }
     if (resend) ctx.fail(409, 'already_verified');
-    ctx.send(200, startSession(db, current));
+    const result = transaction(db, () => startSession(current));
+    ctx.activityChanged?.(current.id);
+    ctx.send(200, result);
   }
 
   function verify(ctx, input) {
@@ -226,10 +246,12 @@ export async function setupAuth(db) {
       const purpose = user?.verified ? 'login' : 'verify';
       if (!consumeChallenge(user, purpose, input.code)) return null;
       if (!user.verified) db.prepare('UPDATE users SET verified = 1 WHERE id = ?').run(user.id);
-      return startSession(db, { ...user, verified: 1 });
+      return { session: startSession({ ...user, verified: 1 }), firstVerification: !user.verified };
     });
     if (!result) ctx.fail(400, 'invalid_code');
-    ctx.send(200, result);
+    if (result.firstVerification) ctx.registrationChanged?.('new');
+    ctx.activityChanged?.(result.session.user.id);
+    ctx.send(200, result.session);
   }
 
   async function recover(ctx, input) {
@@ -271,16 +293,43 @@ export async function setupAuth(db) {
   };
   return {
     demo,
+    activity,
     authenticate(header) {
       const token = bearer(header);
       const digest = token && sessionDigest(token);
-      return { user: findSession(db, digest), digest };
+      const { user, idleExpired } = lookup(digest);
+      return { user, digest, idleExpired };
     },
-    findSession: digest => findSession(db, digest),
+    findSession: digest => lookup(digest).user,
+    lookupSession: lookup,
     async route(ctx) {
-      if (ctx.url.pathname === '/api/me' && ctx.request.method === 'GET') {
-        if (!ctx.user) ctx.fail(401, 'auth_required');
-        ctx.send(200, userDTO(ctx.user));
+      const { pathname } = ctx.url;
+      const { method } = ctx.request;
+      if (pathname === '/api/me' && method === 'GET') {
+        const { user, info } = requireSession(ctx);
+        ctx.send(200, { ...accountDTO(user, info), ...ctx.selfPresence?.(user.id) });
+        return true;
+      }
+      if (pathname === '/api/activity' && method === 'POST') {
+        const { user } = requireSession(ctx);
+        rate(ctx, 'activity:' + ctx.digest, 120, 60_000);
+        const updated = activity.record(ctx.digest);
+        if (!updated) requireSession(ctx);
+        ctx.activityChanged?.(user.id);
+        ctx.send(200, updated);
+        return true;
+      }
+      if (pathname === '/api/me/presence' && method === 'PATCH') {
+        const { user } = requireSession(ctx);
+        if (user.role !== 'customer' || user.status !== 'approved' || !user.verified) ctx.fail(403, 'forbidden');
+        const { visibility } = await ctx.readJson();
+        const current = requireSession(ctx).user;
+        if (current.role !== 'customer' || current.status !== 'approved' || !current.verified) ctx.fail(403, 'forbidden');
+        if (!['online', 'offline'].includes(visibility)) ctx.fail(400, 'invalid_availability');
+        const updated = activity.setCustomerVisibility(ctx.digest, visibility);
+        if (!updated) requireSession(ctx);
+        ctx.activityChanged?.(user.id);
+        ctx.send(200, { visibility, ...updated, ...ctx.selfPresence?.(user.id) });
         return true;
       }
       if (ctx.request.method !== 'POST') return false;
@@ -325,7 +374,7 @@ async function bootstrapAdmin(db) {
   const email = normalizeIdentifier(input, 'email');
   if (!email) throw new Error('USTATAP_ADMIN_EMAIL must be a valid address.');
   const existing = findUser(db, email);
-  if (existing?.role === 'admin') return;
+  if (staffIdentity(db, existing)?.role === 'admin') return;
   if (existing) throw new Error('USTATAP_ADMIN_EMAIL is already assigned to a non-admin user.');
   const password = process.env.USTATAP_ADMIN_PASSWORD;
   if (typeof password !== 'string' || password.length < 14 || password.length > 160) {
@@ -333,7 +382,7 @@ async function bootstrapAdmin(db) {
   }
   const hashed = await hashPassword(password);
   transaction(db, () => {
-    if (findUser(db, email)?.role === 'admin') return;
+    if (staffIdentity(db, findUser(db, email))?.role === 'admin') return;
     db.prepare(`
       INSERT INTO users (id, role, first_name, last_name, email, password_hash, status, verified, created_at)
       VALUES (?, 'admin', 'UstaTap', 'Admin', ?, ?, 'approved', 1, ?)

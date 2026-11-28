@@ -36,6 +36,7 @@
     },
     "plugins": [
       "expo-secure-store",
+      ["expo-notifications", { "defaultChannel": "messages" }],
       ["expo-image-picker", {
         "photosPermission": "UstaTap uses selected photos to publish work in your professional portfolio.",
         "cameraPermission": false,

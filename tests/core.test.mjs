@@ -172,13 +172,21 @@ test('presence, private events, chat history, reports and member blocking use ap
     assert.equal((await api('/chat/' + id, { token: other.token, status: 404 })).code, 'not_found');
 
     const sent = await api('/chat/' + id, { method: 'POST', token: customer.token, body: { body: 'Salam, xidmət qiyməti nə qədərdir?' }, status: 201 });
-    assert.equal((await ustaFeed.receive('chat')).conversationId, id);
-    assert.equal((await api('/chat', { token: usta.token })).items[0].unreadCount, 1);
-    const thread = await api('/chat/' + id, { token: usta.token });
+    assert.deepEqual(await ustaFeed.receive('chat'), { conversationId: id, reason: 'message', unreadTotal: 1, incoming: true });
+    assert.equal((await api('/chat/unread', { token: usta.token })).total, 1);
+    const thread = await api('/chat/' + id + '?markRead=0', { token: usta.token });
     assert.equal(thread.messages[0].id, sent.id);
     assert.equal(thread.messages[0].body, sent.body);
-    assert.ok(thread.messages[0].readAt);
-    assert.equal((await api('/chat', { token: usta.token })).items[0].unreadCount, 0);
+    assert.equal(thread.messages[0].readAt, null);
+    await api('/chat/' + id + '/read', { method: 'POST', token: usta.token, body: { messageIds: [sent.id] } });
+    assert.deepEqual(await ustaFeed.receive('chat'), { conversationId: id, reason: 'read', unreadTotal: 0 });
+    assert.equal((await api('/chat/unread', { token: usta.token })).total, 0);
+    const privateAvailability = await api('/me/presence', { method: 'PATCH', token: customer.token, body: { visibility: 'offline' } });
+    assert.equal(privateAvailability.online, true);
+    const counterpart = await api('/chat/' + id + '?markRead=0', { token: usta.token });
+    assert.equal(counterpart.online, false);
+    assert.equal(counterpart.effectiveAvailability, 'offline');
+    assert.equal('activityAt' in counterpart, false);
     const report = await api('/chat/' + id + '/report', { method: 'POST', token: usta.token, status: 201,
       body: { reason: 'Review this conversation', messageId: sent.id } });
     const queue = await api('/admin/dashboard', { token: admin.token });

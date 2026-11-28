@@ -11,7 +11,11 @@ import { ProfessionalScreen, ProjectScreen } from './Profiles';
 import { api, ApiError, type Catalog, type Session, type User } from './api';
 import { allFilters, type Filters } from './discovery';
 import { languages, localizedPlace, translate, type Locale } from './i18n';
-import { LiveProvider } from './live';
+import { LiveProvider, useLiveConnection } from './live';
+import { useUserActivity } from './activity';
+import { MessageNotice, NotificationSettings, useMessageNotifications } from './notifications';
+import { useUnreadMessages } from './unread';
+import { WebChat, type WebChatMode } from './WebChat';
 import { RulesProvider } from './Terms';
 import { readPreference, readSession, writePreference, writeSession } from './storage';
 import { colors, contentWidth, type T } from './theme';
@@ -61,18 +65,25 @@ function Brand({ onPress }: { onPress: () => void }) {
   );
 }
 
-function TabBar({ selected, navigate, t, compact }: {
-  selected: Tab; navigate: (tab: Tab) => void; t: T; compact: boolean;
+function TabBar({ selected, navigate, t, compact, unread, chatOpen }: {
+  selected: Tab; navigate: (tab: Tab) => void; t: T; compact: boolean; unread: number; chatOpen?: boolean;
 }) {
   return (
     <View style={compact ? styles.mobileTabs : styles.desktopTabs} accessibilityRole="tablist">
       {(compact ? tabs : tabs.slice(0, 4)).map(({ name, Icon }) => (
-        <Pressable accessibilityRole="tab" key={name} accessibilityState={{ selected: selected === name }} onPress={() => navigate(name)} style={({ pressed }) => [
+        <Pressable accessibilityRole="tab" key={name} accessibilityState={{ selected: selected === name, expanded: name === 'chat' ? chatOpen : undefined }}
+          accessibilityLabel={name === 'chat' && unread > 0 ? t('alerts.unread', { count: unread }) : t('nav.' + name)}
+          onPress={() => navigate(name)} style={({ pressed }) => [
           compact ? styles.mobileTab : styles.desktopTab,
           selected === name && (compact ? styles.mobileActive : styles.desktopActive),
           pressed && styles.pressed,
         ]}>
-          <Icon size={compact ? 20 : 16} color={selected === name ? colors.primary : colors.muted} strokeWidth={selected === name ? 2.35 : 1.9} />
+          <View style={styles.navIcon}>
+            <Icon size={compact ? 20 : 16} color={selected === name ? colors.primary : colors.muted} strokeWidth={selected === name ? 2.35 : 1.9} />
+            {name === 'chat' && unread > 0 && (
+              <View style={styles.unreadBadge}><Text style={styles.unreadText}>{unread > 99 ? '99+' : unread}</Text></View>
+            )}
+          </View>
           <Text numberOfLines={1} style={[
             compact ? styles.mobileTabText : styles.desktopTabText,
             selected === name && styles.tabTextActive,
@@ -119,6 +130,12 @@ function Shell() {
   const [saved, setSaved] = useState<string[]>([]);
   const [demo, setDemo] = useState(false);
   const [hasLoaded, setHasLoaded] = useState(false);
+  const [sessionEnded, setSessionEnded] = useState(false);
+  const [webChat, setWebChat] = useState<{ mode: WebChatMode; id?: string; revision: number }>({ mode: 'closed', revision: 0 });
+  const [notice, setNotice] = useState<string>();
+  const lastMessageNotice = useRef(0);
+  const currentToken = useRef(session?.token);
+  currentToken.current = session?.token;
   const returnAfterLogin = useRef<Route | null>(null);
   const t: T = (key, vars) => translate(locale, key, vars);
   const localizedCatalog = {
@@ -155,9 +172,20 @@ function Shell() {
       if (storedSession) {
         try {
           const user = await api<User>('/me', { token: storedSession.token });
-          if (active) setSession({ token: storedSession.token, user });
+          if (active) {
+            setSession({ token: storedSession.token, user });
+            if (user.status === 'approved' && (user.role === 'professional' || user.role === 'admin' || user.role === 'operator')) {
+              setRoute((current) => current.name === 'home' || current.name === 'welcome' ? { name: 'account' } : current);
+            }
+          }
         } catch (error) {
-          if (error instanceof ApiError && error.status === 401) void writeSession(null).catch(() => {});
+          if (active && error instanceof ApiError && error.status === 401) {
+            void writeSession(null).catch(() => {});
+            if (error.code === 'session_expired') {
+              setRoute({ name: 'account', mode: 'login' });
+              setSessionEnded(true);
+            }
+          }
         }
       }
       if (active) {
@@ -169,29 +197,75 @@ function Shell() {
   }, [fetchCatalog]);
 
   const token = session?.token;
+  const status = session?.user.status;
+  const role = session?.user.role;
+  const canChat = status === 'approved' && (role === 'customer' || role === 'professional');
+  const chatToken = canChat ? token : undefined;
+
+  const sessionInvalid = useCallback((invalidToken: string, code?: string) => {
+    if (currentToken.current !== invalidToken) return;
+    currentToken.current = undefined;
+    setSession(null);
+    void writeSession(null).catch(() => {});
+    setNotice(undefined);
+    setWebChat({ mode: 'closed', revision: 0 });
+    setSessionEnded(code === 'session_expired');
+    setRoute({ name: 'account', mode: 'login' });
+    returnAfterLogin.current = null;
+  }, []);
+
+  const { live, foreground } = useLiveConnection(session, sessionInvalid);
+  const recordActivity = useUserActivity(token, sessionInvalid);
+  const sameChatSession = live.chatToken === chatToken;
+  const unread = useUnreadMessages(chatToken, live.chat,
+    sameChatSession ? live.unreadTotal : undefined, sameChatSession ? live.unreadSequence : undefined);
+
+  const openChat = useCallback((id?: string) => {
+    if (Platform.OS === 'web') {
+      setWebChat((current) => ({ mode: 'open', id, revision: current.revision + 1 }));
+    } else {
+      setRoute({ name: 'chat', conversationId: id });
+    }
+    setNotice(undefined);
+  }, []);
+
+  const notifications = useMessageNotifications(chatToken, session?.user.id, locale, openChat);
+
   useEffect(() => {
-    if (!token) return;
-    let active = true;
+    if (!chatToken || !sameChatSession || !live.incomingMessage || live.incomingMessage.sequence <= lastMessageNotice.current) return;
+    const { conversationId, sequence } = live.incomingMessage;
+    lastMessageNotice.current = sequence;
+    if (!foreground) notifications.systemNotice(t('alerts.message'), t('alerts.open'), conversationId);
+    setNotice(conversationId);
+  }, [chatToken, foreground, live.incomingMessage, notifications.systemNotice, sameChatSession, t]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timeout = setTimeout(() => setNotice(undefined), 6500);
+    return () => clearTimeout(timeout);
+  }, [notice, live.incomingMessage?.sequence]);
+
+  useEffect(() => {
+    if (!token || !foreground) return;
+    const controller = new AbortController();
+    let requestPending = false;
     const refresh = () => {
-      void api<User>('/me', { token }).then((user) => {
-        if (!active) return;
+      if (requestPending) return;
+      requestPending = true;
+      void api<User>('/me', { token, signal: controller.signal }).then((user) => {
+        if (controller.signal.aborted || currentToken.current !== token) return;
         setSession((current) => {
-          if (current?.token !== token ||
-            (current.user.status === user.status && current.user.firstName === user.firstName && current.user.lastName === user.lastName)) return current;
-          const next = { token, user };
-          void writeSession(next).catch(() => {});
-          return next;
+          if (current?.token !== token || JSON.stringify(current.user) === JSON.stringify(user)) return current;
+          return { token, user };
         });
       }).catch((error: unknown) => {
-        if (active && error instanceof ApiError && error.status === 401) {
-          setSession((current) => current?.token === token ? null : current);
-          void writeSession(null).catch(() => {});
-        }
-      });
+        if (!controller.signal.aborted && error instanceof ApiError && error.status === 401) sessionInvalid(token, error.code);
+      }).finally(() => { requestPending = false; });
     };
-    const timer = setInterval(refresh, 6_000);
-    return () => { active = false; clearInterval(timer); };
-  }, [token]);
+    refresh();
+    const timer = setInterval(refresh, status === 'pending' ? 5_000 : 12_000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [token, foreground, status, live.session, sessionInvalid]);
 
   useEffect(() => {
     if (Platform.OS !== 'web') return;
@@ -225,7 +299,13 @@ function Shell() {
     setLocaleMenu(false);
     returnAfterLogin.current = null;
     if (tab === 'account') setRoute({ name: 'account' });
-    else if (tab === 'chat') setRoute({ name: 'chat' });
+    else if (tab === 'chat') {
+      if (canChat) openChat();
+      else {
+        if (!session) returnAfterLogin.current = { name: 'chat' };
+        setRoute({ name: 'account', mode: 'login' });
+      }
+    }
     else setRoute({ name: tab });
   };
 
@@ -235,16 +315,30 @@ function Shell() {
   };
 
   const setCurrentSession = (next: Session | null) => {
+    const changedAccount = next?.token !== currentToken.current;
+    currentToken.current = next?.token;
     setSession(next);
     void writeSession(next).catch(() => {});
-    if (next?.user.status === 'approved' && returnAfterLogin.current) {
-      setRoute(returnAfterLogin.current);
-      returnAfterLogin.current = null;
+    if (changedAccount) {
+      setNotice(undefined);
+      setWebChat({ mode: 'closed', revision: 0 });
+      setSessionEnded(false);
+    }
+    if (!changedAccount || next?.user.status !== 'approved') return;
+    const requested = returnAfterLogin.current;
+    returnAfterLogin.current = null;
+    if (next.user.role === 'professional' || next.user.role === 'admin' || next.user.role === 'operator') {
+      setRoute((current) => current.name === 'account' && current.deletion ? current : { name: 'account' });
+    } else if (requested?.name === 'chat') {
+      if (Platform.OS === 'web') setRoute({ name: 'home' });
+      openChat(requested.conversationId);
+    } else if (requested) {
+      setRoute(requested);
     }
   };
 
   const openProfessional = (id: string) => setRoute({ name: 'professional', id, previous: route });
-  const isAdmin = session?.user.role === 'admin' && session.user.status === 'approved';
+  const isStaff = status === 'approved' && (role === 'admin' || role === 'operator');
   const openSearch = (next: Filters) => { setFilters(next); setRoute({ name: 'search' }); };
   const toggleSaved = (id: string) => setSaved((old) => {
     const next = old.includes(id) ? old.filter((value) => value !== id) : [...old, id];
@@ -272,16 +366,17 @@ function Shell() {
   const shared = { catalog: localizedCatalog, t, locale };
   const languageLabel = t('language');
   const selected = activeTab(route);
+  const chatOpen = Platform.OS === 'web' ? canChat && (webChat.mode === 'open' || webChat.mode === 'maximized') : undefined;
   const showNav = route.name !== 'welcome';
 
   return (
-    <LiveProvider session={session}>
+    <LiveProvider value={live}>
       <RulesProvider t={t}>
-        <SafeAreaView style={styles.root} edges={['top', 'bottom', 'left', 'right']}>
+        <SafeAreaView style={styles.root} onTouchStartCapture={Platform.OS === 'web' ? undefined : recordActivity} edges={['top', 'bottom', 'left', 'right']}>
           <View style={styles.header}>
             <View style={[styles.headerContent, compact && styles.headerCompact]}>
               <Brand onPress={() => navigate('home')} />
-              {!compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact={false} />}
+              {!compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact={false} unread={unread} chatOpen={chatOpen} />}
               <View style={styles.headerActions}>
                 {demo && !compact && <View style={styles.demo}><View style={styles.demoDot} /><Text style={styles.demoText}>{t('preview')}</Text></View>}
                 <Pressable
@@ -331,13 +426,13 @@ function Shell() {
             {route.name === 'professional' && (
               <ProfessionalScreen key={route.id} {...shared} id={route.id} session={session}
                 onBack={() => setRoute(route.previous)} onProject={(id) => setRoute({ name: 'project', id, previous: route })}
-                onRequireAccount={requireAccount} onChat={(conversationId) => setRoute({ name: 'chat', conversationId })}
+                onRequireAccount={requireAccount} onChat={openChat}
               />
             )}
             {route.name === 'project' && (
               <ProjectScreen key={route.id} {...shared} id={route.id} session={session} onBack={() => setRoute(route.previous)} onRequireAccount={requireAccount} />
             )}
-            {route.name === 'chat' && (
+            {route.name === 'chat' && Platform.OS !== 'web' && (
               <ChatScreen {...shared} session={session} onRequireAccount={requireAccount} conversationId={route.conversationId} />
             )}
             {route.name === 'account' && route.deletion && (
@@ -346,11 +441,17 @@ function Shell() {
                 <Text style={styles.deletionText}>{t('accountDeletionBody')}</Text>
               </View>
             )}
+            {route.name === 'account' && sessionEnded && (
+              <Text accessibilityRole="alert" style={styles.sessionWarning}>{t('session.idleExpired')}</Text>
+            )}
             {route.name === 'account' && (
-              isAdmin && session && !route.deletion ? <Admin session={session} t={t} locale={locale} onLogout={logout} onProfile={openProfessional} />
+              isStaff && session && !route.deletion ? <Admin session={session} t={t} locale={locale} onLogout={logout} onProfile={openProfessional} />
                 : <AccountScreen key={route.mode + ':' + route.role} {...shared} session={session} onSession={setCurrentSession} initialMode={route.mode} initialRole={route.role} manualUpgradesEnabled={demo} />
             )}
-            {route.name === 'account' && !isAdmin && legalPages.length > 0 && (
+            {route.name === 'account' && notifications.available && canChat && (
+              <NotificationSettings {...notifications} t={t} />
+            )}
+            {route.name === 'account' && !isStaff && legalPages.length > 0 && (
               <View style={styles.legal}>
                 {legalPages.map(({ label, url }) => (
                   <Pressable key={label} accessibilityRole="link" onPress={() => void Linking.openURL(url).catch(() => {})}>
@@ -361,7 +462,13 @@ function Shell() {
             )}
             {localeMenu && <Pressable accessibilityElementsHidden importantForAccessibility="no" accessible={false} onPress={() => setLocaleMenu(false)} style={styles.scrim} />}
           </View>
-          {compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact />}
+          {compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact unread={unread} chatOpen={chatOpen} />}
+          {Platform.OS === 'web' && canChat && (
+            <WebChat {...shared} session={session} onRequireAccount={requireAccount}
+              mode={webChat.mode} onModeChange={(mode) => setWebChat((current) => ({ ...current, mode }))}
+              conversationId={webChat.id} selectionRevision={webChat.revision} bottomInset={compact ? 58 : 0} />
+          )}
+          {notice && canChat && <MessageNotice t={t} top={compact ? 66 : 77} onOpen={() => openChat(notice)} onDismiss={() => setNotice(undefined)} />}
         </SafeAreaView>
       </RulesProvider>
     </LiveProvider>
@@ -389,6 +496,10 @@ const styles = StyleSheet.create({
   desktopTabs: { flexDirection: 'row', gap: 3, alignItems: 'center' },
   desktopTab: { minHeight: 39, borderRadius: 8, paddingHorizontal: 10, flexDirection: 'row', alignItems: 'center', gap: 6 },
   desktopActive: { backgroundColor: colors.blueTint },
+  navIcon: { position: 'relative' },
+  unreadBadge: { position: 'absolute', right: -7, top: -7, minWidth: 15, height: 15, borderRadius: 9, paddingHorizontal: 2, alignItems: 'center', justifyContent: 'center', backgroundColor: '#C42143', borderWidth: 1, borderColor: 'white' },
+  unreadText: { color: 'white', fontSize: 9, fontWeight: '800', lineHeight: 11 },
+  sessionWarning: { alignSelf: 'center', color: colors.red, textAlign: 'center', fontWeight: '600', paddingHorizontal: 16, paddingTop: 12 },
   desktopTabText: { fontSize: 13, color: colors.muted, fontWeight: '600' },
   mobileTabs: { flexDirection: 'row', minHeight: 56, borderTopWidth: 1, borderTopColor: colors.line, backgroundColor: 'white', paddingHorizontal: 6 },
   mobileTab: { flex: 1, minWidth: 0, alignItems: 'center', justifyContent: 'center', gap: 3, paddingVertical: 6, paddingHorizontal: 2 },

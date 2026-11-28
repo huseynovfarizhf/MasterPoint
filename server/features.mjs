@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { parsePhoneNumberWithError } from 'libphonenumber-js/max';
 import sharp from 'sharp';
+import { canStaff, initStaff, recordStaffView, requireStaff, staffRoutes, writeAudit } from './staff.mjs';
 
 const freeSlots = 5;
 const maxImages = 5;
@@ -115,6 +117,7 @@ export function initFeatures(db) {
     ) STRICT;
     CREATE INDEX IF NOT EXISTS audit_by_target ON audit_log(target_type, target_id, action, created_at DESC);
   `);
+  initStaff(db);
   const insertPackage = db.prepare('INSERT OR IGNORE INTO packages (id, extra_slots, price) VALUES (?, ?, ?)');
   const updatePrice = db.prepare('UPDATE packages SET price = ? WHERE id = ?');
   insertPackage.run('free', 0, 0);
@@ -214,11 +217,16 @@ function textValue(ctx, input, maxLength, { required = false, name = 'text' } = 
 }
 
 function contactNumber(ctx, value, field) {
-  const result = textValue(ctx, value, 35, { name: field });
+  const result = textValue(ctx, value, 50, { name: field });
   if (!result) return null;
-  const phone = result.replace(/[ ().-]/g, '');
-  if (!/^\+[1-9]\d{7,14}$/.test(phone)) ctx.fail(400, 'invalid_phone', { field });
-  return phone;
+  let phone;
+  try {
+    phone = parsePhoneNumberWithError(result, { defaultCountry: 'AZ', extract: false });
+  } catch {
+    ctx.fail(400, 'invalid_phone', { field });
+  }
+  if (!phone.isValid() || phone.ext) ctx.fail(400, 'invalid_phone', { field });
+  return phone.number;
 }
 
 function location(ctx, cityInput, localityInput, requireLocalityIfPresent = false) {
@@ -554,6 +562,7 @@ async function submitReport(ctx) {
     INSERT INTO complaints (id, target_type, target_id, professional_id, submitter_id, reason, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `).run(id, targetType, targetId, target.professional_id, user?.id ?? null, reason, currentTime());
+  ctx.complaintsChanged?.();
   ctx.send(201, { id });
 }
 
@@ -591,27 +600,34 @@ async function requestPackage(ctx) {
 }
 
 function getAdminDashboard(ctx) {
-  approvedUser(ctx, 'admin');
-  const users = ctx.db.prepare(`
+  const staff = requireStaff(ctx, ['registration.view', 'complaints.view']);
+  const fullAdmin = staff.role === 'admin';
+  const mayViewRegistrations = canStaff(staff, 'registration.view');
+  const mayViewComplaints = canStaff(staff, 'complaints.view');
+  if (mayViewRegistrations) recordStaffView(ctx.db, staff, 'registration.view');
+  if (mayViewComplaints) recordStaffView(ctx.db, staff, 'complaints.view');
+  const users = mayViewRegistrations ? ctx.db.prepare(`
     SELECT u.*, p.id AS professional_id,
       (SELECT COUNT(*) FROM reviews r WHERE r.user_id = u.id) AS review_count
     FROM users u LEFT JOIN professionals p ON p.user_id = u.id
+    WHERE NOT EXISTS (SELECT 1 FROM staff_accounts s WHERE s.user_id = u.id)
+    ${fullAdmin ? '' : "AND u.role IN ('customer','professional') AND u.status = 'pending' AND u.verified = 1"}
     ORDER BY (u.status = 'pending') DESC, u.created_at DESC, u.id LIMIT ?
   `).all(moderationLimit).map(row => ({
     id: row.id,
     name: row.name ?? `${row.first_name} ${row.last_name}`,
     firstName: row.first_name,
     lastName: row.last_name,
-    email: row.email,
-    phone: row.phone,
+    email: fullAdmin ? row.email : null,
+    phone: fullAdmin ? row.phone : null,
     role: row.role,
     status: row.status,
     verified: Boolean(row.verified),
     createdAt: row.created_at,
-    reviewCount: row.review_count,
-    professionalId: row.professional_id,
-  }));
-  const complaints = ctx.db.prepare(`
+    reviewCount: fullAdmin ? row.review_count : 0,
+    professionalId: fullAdmin ? row.professional_id : null,
+  })) : [];
+  const complaints = mayViewComplaints ? ctx.db.prepare(`
     SELECT c.*, owner.first_name || ' ' || owner.last_name AS professional_name,
       reporter.first_name || ' ' || reporter.last_name AS reporter_name, project.title AS project_title,
       review.first_name || ' ' || review.last_name AS review_name,
@@ -625,27 +641,28 @@ function getAdminDashboard(ctx) {
   `).all(moderationLimit).map(row => ({
     id: row.id,
     targetType: row.target_type,
-    targetId: row.target_id,
-    targetProfessionalId: row.professional_id,
-    targetLabel: row.project_title ?? row.review_name ?? row.reported_name ?? row.professional_name,
-    reportedUserId: row.reported_user_id,
-    reporterName: row.reporter_name,
+    targetId: fullAdmin || !['conversation', 'message'].includes(row.target_type) ? row.target_id : '',
+    targetProfessionalId: fullAdmin || !['conversation', 'message'].includes(row.target_type) ? row.professional_id : null,
+    targetLabel: row.project_title ?? row.review_name ?? (fullAdmin ? row.reported_name : null) ??
+      (fullAdmin || !['conversation', 'message'].includes(row.target_type) ? row.professional_name : null),
+    reportedUserId: fullAdmin ? row.reported_user_id : null,
+    reporterName: fullAdmin ? row.reporter_name : null,
     status: row.status,
     reason: row.reason,
     resolution: row.resolution,
     createdAt: row.created_at,
-  }));
-  const payments = ctx.db.prepare(`
+  })) : [];
+  const payments = fullAdmin ? ctx.db.prepare(`
     SELECT r.*, package.extra_slots, u.first_name || ' ' || u.last_name AS professional_name
     FROM package_requests r JOIN packages package ON package.id = r.package_id
     JOIN professionals p ON p.id = r.professional_id JOIN users u ON u.id = p.user_id
     ORDER BY (r.status = 'pending') DESC, r.created_at DESC, r.id LIMIT ?
-  `).all(moderationLimit).map(paymentDTO);
-  const reviews = ctx.db.prepare(`
+  `).all(moderationLimit).map(paymentDTO) : [];
+  const reviews = fullAdmin ? ctx.db.prepare(`
     SELECT r.*, p.title AS project_title FROM reviews r JOIN projects p ON p.id = r.project_id
     ORDER BY r.created_at DESC, r.id LIMIT ?
-  `).all(moderationLimit).map(row => reviewDTO(row, true));
-  const audit = ctx.db.prepare(`
+  `).all(moderationLimit).map(row => reviewDTO(row, true)) : [];
+  const audit = fullAdmin ? ctx.db.prepare(`
     SELECT a.*, u.first_name || ' ' || u.last_name AS actor_name FROM audit_log a
     LEFT JOIN users u ON u.id = a.actor_id ORDER BY a.created_at DESC, a.id LIMIT ?
   `).all(moderationLimit).map(row => ({
@@ -657,15 +674,15 @@ function getAdminDashboard(ctx) {
     targetId: row.target_id,
     reason: row.reason,
     createdAt: row.created_at,
-  }));
-  ctx.send(200, { users, complaints, payments, reviews, audit });
-}
-
-function writeAudit(db, actorId, action, targetType, targetId, reason, previousStatus) {
-  db.prepare(`
-    INSERT INTO audit_log (id, actor_id, action, target_type, target_id, reason, previous_status, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(randomUUID(), actorId, action, targetType, targetId, reason, previousStatus, currentTime());
+  })) : [];
+  const counts = {
+    pendingRegistrations: mayViewRegistrations ? ctx.db.prepare(`
+      SELECT COUNT(*) AS count FROM users WHERE status = 'pending' AND verified = 1 AND role IN ('customer','professional')
+    `).get().count : 0,
+    openComplaints: mayViewComplaints ? ctx.db.prepare("SELECT COUNT(*) AS count FROM complaints WHERE status = 'open'").get().count : 0,
+    pendingUpgrades: fullAdmin ? ctx.db.prepare("SELECT COUNT(*) AS count FROM package_requests WHERE status = 'pending'").get().count : 0,
+  };
+  ctx.send(200, { users, complaints, payments, reviews, audit, counts });
 }
 
 function moderateUser(ctx, admin, id, status, reason) {
@@ -673,6 +690,9 @@ function moderateUser(ctx, admin, id, status, reason) {
   if (!target) ctx.fail(404, 'not_found');
   if (target.role === 'admin') ctx.fail(403, 'forbidden');
   if (!['approved', 'rejected', 'blocked'].includes(status)) ctx.fail(400, 'invalid_input', { field: 'status' });
+  if (admin.role === 'operator' && (status === 'blocked' || target.status !== 'pending' || !target.verified)) {
+    ctx.fail(403, 'forbidden');
+  }
   if (target.status === status) return;
   let nextStatus = status;
   let action = `account.${status}`;
@@ -746,19 +766,27 @@ const adminActions = {
 };
 
 async function adminAction(ctx, section, id) {
-  approvedUser(ctx, 'admin');
+  const permission = section === 'users' ? 'registration.decide' :
+    section === 'complaints' ? 'complaints.decide' : undefined;
+  requireStaff(ctx, permission);
   const body = await ctx.readJson();
-  const admin = approvedUser(ctx, 'admin');
-  const status = textValue(ctx, body.status, 30, { required: true, name: 'status' });
+  const requestedStatus = textValue(ctx, body.status, 30, { required: true, name: 'status' });
+  const complaintOutcomes = { approved: 'resolved', rejected: 'dismissed' };
+  const status = section === 'complaints' && Object.hasOwn(complaintOutcomes, requestedStatus)
+    ? complaintOutcomes[requestedStatus] : requestedStatus;
   const reason = textValue(ctx, body.reason, 1500, {
     required: ['rejected', 'blocked', 'resolved', 'dismissed'].includes(status),
     name: 'reason',
   });
-  transaction(ctx.db, () => adminActions[section](ctx, admin, id, status, reason));
+  transaction(ctx.db, () => adminActions[section](ctx, requireStaff(ctx, permission), id, status, reason));
   if (section === 'users') {
     const professional = ctx.db.prepare('SELECT id FROM professionals WHERE user_id = ?').get(id);
     ctx.revalidateStreams?.();
+    ctx.userChanged?.(id);
+    ctx.registrationChanged?.();
     if (professional) ctx.profileChanged?.(professional.id);
+  } else if (section === 'complaints') {
+    ctx.complaintsChanged?.();
   } else if (section === 'reviews') {
     const project = ctx.db.prepare(`
       SELECT p.professional_id FROM reviews r JOIN projects p ON p.id = r.project_id WHERE r.id = ?
@@ -770,7 +798,7 @@ async function adminAction(ctx, section, id) {
 
 async function deleteAccount(ctx) {
   if (!ctx.user) ctx.fail(401, 'auth_required');
-  if (ctx.user.role === 'admin') ctx.fail(403, 'forbidden');
+  if (['admin', 'operator'].includes(ctx.user.role)) ctx.fail(403, 'forbidden');
   consumeLimit(ctx, 'deletion', ctx.user.id, 5, 600_000);
   const body = await ctx.readJson();
   const user = ctx.db.prepare('SELECT * FROM users WHERE id = ?').get(ctx.user.id);
@@ -810,6 +838,7 @@ export async function features(ctx) {
   } else if (pathname === '/api/reports' && method === 'POST') await submitReport(ctx);
   else if (pathname === '/api/admin/dashboard' && method === 'GET') getAdminDashboard(ctx);
   else if (pathname === '/api/me' && method === 'DELETE') await deleteAccount(ctx);
+  else if (await staffRoutes(ctx, transaction)) return true;
   else {
     const ownProject = /^\/api\/me\/projects\/([a-zA-Z0-9_-]+)$/.exec(pathname)?.[1];
     const publicProject = /^\/api\/projects\/([a-zA-Z0-9_-]+)$/.exec(pathname)?.[1];
