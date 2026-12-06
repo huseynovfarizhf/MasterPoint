@@ -2,11 +2,13 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, BackHandler, Image, Linking, Platform, Pressable, StyleSheet, Text, View, useWindowDimensions } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
-import { ArrowRight, Bookmark, Check, Globe2, Hammer, Home, MessageCircle, Search, UserRound } from 'lucide-react-native';
+import { ArrowLeft, ArrowRight, Bookmark, Check, ClipboardList, Globe2, Hammer, Home, MessageCircle, Search, UserRound } from 'lucide-react-native';
 import { LinearGradient } from 'expo-linear-gradient';
 import { AccountScreen, ChatScreen } from './Account';
 import { Admin } from './Admin';
 import { Discover } from './Discover';
+import { Jobs } from './Jobs';
+import { emptyJobDraft, type JobDraft } from './jobsApi';
 import { ProfessionalScreen, ProjectScreen } from './Profiles';
 import { api, ApiError, type Catalog, type Session, type User } from './api';
 import { allFilters, type Filters } from './discovery';
@@ -28,17 +30,20 @@ const legalPages = [
   { label: 'legalSupport', url: process.env.EXPO_PUBLIC_SUPPORT_URL },
 ].filter((page): page is { label: string; url: string } => typeof page.url === 'string' && /^https:\/\//i.test(page.url));
 
-type Tab = 'home' | 'search' | 'saved' | 'chat' | 'account';
+type Tab = 'home' | 'search' | 'jobs' | 'saved' | 'chat' | 'account';
+type JobRoute = { name: 'jobs'; jobId?: string } | { name: 'job-create'; previous: Route };
 type Route =
   | { name: 'welcome' }
   | { name: 'home' | 'search' | 'saved' }
-  | { name: 'chat'; conversationId?: string }
-  | { name: 'account'; mode?: 'login' | 'register'; role?: 'customer' | 'professional'; deletion?: boolean }
+  | JobRoute
+  | { name: 'chat'; conversationId?: string; previous?: JobRoute }
+  | { name: 'account'; mode?: 'login' | 'register'; role?: 'customer' | 'professional'; deletion?: boolean; returnToJobs?: JobRoute }
   | { name: 'professional' | 'project'; id: string; previous: Route };
 
 const tabs = [
   { name: 'home', Icon: Home },
   { name: 'search', Icon: Search },
+  { name: 'jobs', Icon: ClipboardList },
   { name: 'saved', Icon: Bookmark },
   { name: 'chat', Icon: MessageCircle },
   { name: 'account', Icon: UserRound },
@@ -53,7 +58,14 @@ function initialRoute(): Route {
 
 function activeTab(route: Route): Tab {
   if (route.name === 'professional' || route.name === 'project') return activeTab(route.previous);
+  if (route.name === 'job-create') return 'jobs';
   return route.name === 'welcome' ? 'home' : route.name;
+}
+
+function jobReturn(route: Route, role: User['role']): JobRoute | undefined {
+  if (route.name !== 'account' || !route.returnToJobs) return undefined;
+  if (role === 'customer') return route.returnToJobs;
+  if (role === 'professional') return { name: 'jobs' };
 }
 
 function Brand({ onPress }: { onPress: () => void }) {
@@ -65,12 +77,23 @@ function Brand({ onPress }: { onPress: () => void }) {
   );
 }
 
-function TabBar({ selected, navigate, t, compact, unread, chatOpen }: {
-  selected: Tab; navigate: (tab: Tab) => void; t: T; compact: boolean; unread: number; chatOpen?: boolean;
+function ReturnButton({ label, onPress }: { label: string; onPress: () => void }) {
+  return (
+    <Pressable accessibilityRole="button" onPress={onPress} style={styles.returnButton}>
+      <ArrowLeft size={17} color={colors.primary} />
+      <Text style={styles.sessionText}>{label}</Text>
+    </Pressable>
+  );
+}
+
+function TabBar({ selected, navigate, t, compact, unread, chatOpen, showJobs }: {
+  selected: Tab; navigate: (tab: Tab) => void; t: T; compact: boolean; unread: number; chatOpen?: boolean; showJobs: boolean;
 }) {
+  const visible = tabs.filter(({ name }) => (showJobs || name !== 'jobs')
+    && (compact ? name !== 'search' || !showJobs : name !== 'account'));
   return (
     <View style={compact ? styles.mobileTabs : styles.desktopTabs} accessibilityRole="tablist">
-      {(compact ? tabs : tabs.slice(0, 4)).map(({ name, Icon }) => (
+      {visible.map(({ name, Icon }) => (
         <Pressable accessibilityRole="tab" key={name} accessibilityState={{ selected: selected === name, expanded: name === 'chat' ? chatOpen : undefined }}
           accessibilityLabel={name === 'chat' && unread > 0 ? t('alerts.unread', { count: unread }) : t('nav.' + name)}
           onPress={() => navigate(name)} style={({ pressed }) => [
@@ -120,8 +143,9 @@ function Welcome({ t, onStart, onLogin }: { t: T; onStart: () => void; onLogin: 
 
 function Shell() {
   const { width } = useWindowDimensions();
-  const compact = width < 815;
+  const compact = width < 920;
   const [route, setRoute] = useState<Route>(initialRoute);
+  const [jobDraft, setJobDraft] = useState<JobDraft>(emptyJobDraft);
   const [filters, setFilters] = useState<Filters>(allFilters);
   const [catalog, setCatalog] = useState<Catalog>(emptyCatalog);
   const [locale, setLocale] = useState<Locale>('az');
@@ -136,6 +160,8 @@ function Shell() {
   const lastMessageNotice = useRef(0);
   const currentToken = useRef(session?.token);
   currentToken.current = session?.token;
+  const currentRoute = useRef(route);
+  currentRoute.current = route;
   const t: T = (key, vars) => translate(locale, key, vars);
   const localizedCatalog = {
     ...catalog,
@@ -205,6 +231,7 @@ function Shell() {
     if (currentToken.current !== invalidToken) return;
     currentToken.current = undefined;
     setSession(null);
+    setJobDraft(emptyJobDraft);
     void writeSession(null).catch(() => {});
     setNotice(undefined);
     setWebChat({ mode: 'closed', revision: 0 });
@@ -218,11 +245,11 @@ function Shell() {
   const unread = useUnreadMessages(chatToken, live.chat,
     sameChatSession ? live.unreadTotal : undefined, sameChatSession ? live.unreadSequence : undefined);
 
-  const openChat = useCallback((id?: string) => {
+  const openChat = useCallback((id?: string, previous?: JobRoute) => {
     if (Platform.OS === 'web') {
       setWebChat((current) => ({ mode: 'open', id, revision: current.revision + 1 }));
     } else {
-      setRoute({ name: 'chat', conversationId: id });
+      setRoute({ name: 'chat', conversationId: id, previous });
     }
     setNotice(undefined);
   }, []);
@@ -266,6 +293,11 @@ function Shell() {
   }, [token, foreground, status, live.session, sessionInvalid]);
 
   useEffect(() => {
+    if (status !== 'approved' || !role) return;
+    setRoute((current) => jobReturn(current, role) ?? current);
+  }, [status, role]);
+
+  useEffect(() => {
     if (Platform.OS !== 'web') return;
     document.documentElement.lang = locale;
     const closeWithEscape = (event: KeyboardEvent) => {
@@ -279,7 +311,10 @@ function Shell() {
     if (Platform.OS !== 'android') return;
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
       if (localeMenu) { setLocaleMenu(false); return true; }
-      if (route.name === 'professional' || route.name === 'project') { setRoute(route.previous); return true; }
+      if (route.name === 'professional' || route.name === 'project' || route.name === 'job-create') { setRoute(route.previous); return true; }
+      if (route.name === 'jobs' && route.jobId) { setRoute({ name: 'jobs' }); return true; }
+      if (route.name === 'chat' && route.previous) { setRoute(route.previous); return true; }
+      if (route.name === 'account' && route.returnToJobs) { setRoute(route.returnToJobs); return true; }
       if (route.name !== 'home' && route.name !== 'welcome') { setRoute({ name: 'home' }); return true; }
       return false;
     });
@@ -302,6 +337,7 @@ function Shell() {
         setRoute({ name: 'account', mode: 'login' });
       }
     }
+    else if (tab === 'jobs') setRoute({ name: 'jobs' });
     else setRoute({ name: tab });
   };
 
@@ -315,6 +351,7 @@ function Shell() {
     setSession(next);
     void writeSession(next).catch(() => {});
     if (changedAccount) {
+      if (!next || (session && next.user.id !== session.user.id)) setJobDraft(emptyJobDraft);
       setNotice(undefined);
       setWebChat({ mode: 'closed', revision: 0 });
       setSessionEnded(false);
@@ -322,7 +359,7 @@ function Shell() {
     if (!changedAccount || next?.user.status !== 'approved') return;
     setRoute((current) => {
       if (current.name === 'account' && current.deletion) return current;
-      return next.user.role === 'customer' ? { name: 'home' } : { name: 'account' };
+      return jobReturn(current, next.user.role) ?? (next.user.role === 'customer' ? { name: 'home' } : { name: 'account' });
     });
   };
 
@@ -335,6 +372,16 @@ function Shell() {
 
   const openProfessional = (id: string) => setRoute({ name: 'professional', id, previous: route });
   const isStaff = status === 'approved' && (role === 'admin' || role === 'operator');
+  const openJobForm = (cityId?: string) => {
+    if (cityId) setJobDraft((current) => current.cityId ? current : { ...current, cityId });
+    setRoute({ name: 'job-create', previous: route });
+  };
+  const openJob = (jobId?: string) => setRoute({ name: 'jobs', jobId });
+  const openQuoteChat = async (professionalId: string) => {
+    if (!token || route.name !== 'jobs') return;
+    const { id } = await api<{ id: string }>('/chat', { method: 'POST', token, body: { professionalId } });
+    if (currentToken.current === token && currentRoute.current === route) openChat(id, route);
+  };
   const openSearch = (next: Filters) => { setFilters(next); setRoute({ name: 'search' }); };
   const toggleSaved = (id: string) => setSaved((old) => {
     const next = old.includes(id) ? old.filter((value) => value !== id) : [...old, id];
@@ -361,9 +408,11 @@ function Shell() {
 
   const shared = { catalog: localizedCatalog, t, locale };
   const languageLabel = t('language');
-  const selected = activeTab(route);
+  const tab = activeTab(route);
+  const selected = compact && !isStaff && tab === 'search' ? 'home' : tab;
   const chatOpen = Platform.OS === 'web' ? canChat && (webChat.mode === 'open' || webChat.mode === 'maximized') : undefined;
   const showNav = route.name !== 'welcome';
+  const returnToJob = route.name === 'account' ? route.returnToJobs : route.name === 'chat' ? route.previous : undefined;
 
   return (
     <LiveProvider value={live}>
@@ -372,7 +421,7 @@ function Shell() {
           <View style={styles.header}>
             <View style={[styles.headerContent, compact && styles.headerCompact]}>
               <Brand onPress={() => navigate('home')} />
-              {!compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact={false} unread={unread} chatOpen={chatOpen} />}
+              {!compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact={false} unread={unread} chatOpen={chatOpen} showJobs={!isStaff} />}
               <View style={styles.headerActions}>
                 {demo && !compact && <View style={styles.demo}><View style={styles.demoDot} /><Text style={styles.demoText}>{t('preview')}</Text></View>}
                 <Pressable
@@ -412,11 +461,22 @@ function Shell() {
           </View>
 
           <View style={styles.main}>
+            {returnToJob && <ReturnButton label={t('back')} onPress={() => setRoute(returnToJob)} />}
             {route.name === 'welcome' && hasLoaded && <Welcome t={t} onStart={welcomeStart} onLogin={requireAccount} />}
             {(route.name === 'home' || route.name === 'search' || route.name === 'saved') && (
               <Discover {...shared} filters={filters} onFilters={setFilters} onSearch={openSearch} onProfessional={openProfessional} mode={route.name}
                 onHome={() => navigate('home')} saved={saved} onSave={toggleSaved}
+                onPostJob={!isStaff && role !== 'professional' ? openJobForm : undefined}
                 onProfessionalSignup={() => setRoute({ name: 'account', mode: 'register', role: 'professional' })}
+              />
+            )}
+            {(route.name === 'jobs' || route.name === 'job-create') && (
+              <Jobs {...shared} session={session} screen={route.name === 'job-create' ? 'create' : 'jobs'}
+                jobId={route.name === 'jobs' ? route.jobId : undefined} onViewJob={openJob}
+                draft={jobDraft} onDraftChange={setJobDraft} onCreate={openJobForm} onPosted={openJob}
+                onBack={() => route.name === 'job-create' ? setRoute(route.previous) : route.jobId ? openJob() : navigate('home')}
+                onSignIn={() => setRoute({ name: 'account', mode: 'login', returnToJobs: route })}
+                onOpenChat={openQuoteChat} onProfile={openProfessional}
               />
             )}
             {route.name === 'professional' && (
@@ -458,7 +518,7 @@ function Shell() {
             )}
             {localeMenu && <Pressable accessibilityElementsHidden importantForAccessibility="no" accessible={false} onPress={() => setLocaleMenu(false)} style={styles.scrim} />}
           </View>
-          {compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact unread={unread} chatOpen={chatOpen} />}
+          {compact && showNav && <TabBar selected={selected} navigate={navigate} t={t} compact unread={unread} chatOpen={chatOpen} showJobs={!isStaff} />}
           {Platform.OS === 'web' && canChat && (
             <WebChat {...shared} session={session} onRequireAccount={requireAccount}
               mode={webChat.mode} onModeChange={(mode) => setWebChat((current) => ({ ...current, mode }))}
@@ -481,7 +541,7 @@ export default function App() {
 }
 
 const styles = StyleSheet.create({
-  root: { flex: 1, backgroundColor: colors.surface },
+  root: { flex: 1, backgroundColor: colors.canvas },
   header: { position: 'relative', zIndex: 20, backgroundColor: colors.surface, borderBottomWidth: 1, borderBottomColor: colors.line },
   headerContent: { width: '100%', maxWidth: contentWidth + 48, alignSelf: 'center', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', minHeight: 69, paddingHorizontal: 24, gap: 12 },
   headerCompact: { minHeight: 58, paddingHorizontal: 16 },
@@ -499,7 +559,7 @@ const styles = StyleSheet.create({
   desktopTabText: { fontSize: 13, color: colors.muted, fontWeight: '600' },
   mobileTabs: { flexDirection: 'row', minHeight: 56, borderTopWidth: 1, borderTopColor: colors.line, backgroundColor: 'white', paddingHorizontal: 6 },
   mobileTab: { flex: 1, minWidth: 0, alignItems: 'center', justifyContent: 'center', gap: 3, paddingVertical: 6, paddingHorizontal: 2 },
-  mobileActive: { backgroundColor: '#F4F6FE' },
+  mobileActive: { backgroundColor: colors.blueTint },
   mobileTabText: { fontSize: 10, color: colors.muted, fontWeight: '600' },
   tabTextActive: { fontWeight: '800', color: colors.primary },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8, position: 'relative', zIndex: 24 },
@@ -517,6 +577,7 @@ const styles = StyleSheet.create({
   localeCurrent: { color: colors.primary, fontWeight: '800' },
   pressed: { backgroundColor: colors.blueTint },
   main: { flex: 1, backgroundColor: colors.canvas },
+  returnButton: { alignSelf: 'flex-start', flexDirection: 'row', alignItems: 'center', minHeight: 44, paddingHorizontal: 16, gap: 6 },
   scrim: { position: 'absolute', top: 0, right: 0, bottom: 0, left: 0, zIndex: 20 },
   legal: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 14, padding: 12, backgroundColor: colors.canvas },
   legalLink: { color: colors.primary, fontSize: 12, fontWeight: '700' },

@@ -5,6 +5,7 @@ import { openDatabase, transaction } from './db.mjs';
 import { createRateLimiter, setupAuth, verifyPassword } from './auth.mjs';
 import { avatarRoutes, professionalAvatar } from './avatars.mjs';
 import { features, getProjects, getReviews } from './features.mjs';
+import { jobsRoutes } from './jobs.mjs';
 import { createNotifications } from './notifications.mjs';
 import { canStaff } from './staff.mjs';
 import { serveStatic } from './static.mjs';
@@ -275,13 +276,22 @@ const profileSelect = `
 `;
 const publicProfile = "u.status = 'approved' AND u.verified = 1 AND c.active = 1";
 
+function profileSummary(row) {
+  return {
+    firstName: row.first_name,
+    lastName: row.last_name,
+    rating: row.rating,
+    reviewCount: row.review_count,
+    avatar: professionalAvatar(row),
+  };
+}
+
 function profileDTO(row, { includePrivate = false, detail = false } = {}) {
   const projects = detail ? getProjects(db, row.id) : getProjects(db, row.id).slice(0, 3);
   const reviews = detail ? getReviews(db, row.id) : undefined;
   return {
     id: row.id,
-    firstName: row.first_name,
-    lastName: row.last_name,
+    ...profileSummary(row),
     cityId: row.city_id,
     localityId: row.district_id,
     categoryId: row.category_id,
@@ -290,9 +300,6 @@ function profileDTO(row, { includePrivate = false, detail = false } = {}) {
     availability: row.availability,
     ...selfPresence(row.user_id, row.availability),
     ...(!includePrivate && row.availability === 'offline' ? { online: false } : {}),
-    rating: row.rating,
-    reviewCount: row.review_count,
-    avatar: professionalAvatar(row),
     cover: row.cover,
     experience: row.experience,
     projects: detail ? projects.map(project => ({ ...project, reviews: reviews.filter(review => review.projectId === project.id) })) : projects,
@@ -305,6 +312,11 @@ function professional(id, { includePrivate = false } = {}) {
   const restriction = includePrivate ? '' : ' AND ' + publicProfile;
   const row = db.prepare(profileSelect + ' WHERE p.id = ?' + restriction).get(id);
   return row ? profileDTO(row, { includePrivate, detail: true }) : null;
+}
+
+function publicProfessionalSummary(id) {
+  const row = db.prepare(profileSelect + ' WHERE p.id = ? AND ' + publicProfile).get(id);
+  return row ? profileSummary(row) : null;
 }
 
 function discover(params) {
@@ -643,7 +655,8 @@ async function api(ctx) {
         ctx.send(200, item);
       }
     } else if (chat && await chatRoute(ctx, chat[1], chat[2])) return;
-    else if (await auth.route(ctx) || await avatarRoutes(ctx, requireApproved, rate) || await features(ctx)) return;
+    else if (await auth.route(ctx) || await avatarRoutes(ctx, requireApproved, rate)
+      || await jobsRoutes(ctx, { requireApproved, rate, transaction, publicProfessionalSummary }) || await features(ctx)) return;
     else fail(404, 'not_found');
   }
 }

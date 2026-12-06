@@ -1,6 +1,7 @@
 import accountUpdates from './accountUpdatesI18n';
 import updates from './updatesI18n';
 import avatarTranslations from './avatarI18n';
+import jobTranslations from './jobsI18n';
 
 export const languages = [
   { id: 'az', name: 'Azərbaycan dili' },
@@ -18,6 +19,7 @@ const dictionary = {
   ...accountUpdates,
   ...updates,
   ...avatarTranslations,
+  ...jobTranslations,
   'account.title': ['Hesabınız', 'Your account', 'Ваш аккаунт', 'Hesabınız', '您的账户'],
   'account.welcome': ['UstaTap-a xoş gəlmisiniz', 'Welcome to UstaTap', 'Добро пожаловать в UstaTap', 'UstaTap’a hoş geldiniz', '欢迎使用 UstaTap'],
   'account.intro': ['Ustalarla əlaqə saxlamaq, yazışmaq və ya işlərinizi nümayiş etdirmək üçün daxil olun.', 'Sign in to contact professionals, chat, or showcase your work.', 'Войдите, чтобы связаться с мастерами, общаться и показывать свои работы.', 'Ustalarla iletişim kurmak, mesajlaşmak veya işlerinizi sergilemek için giriş yapın.', '登录后可联系师傅、发送消息或展示您的作品。'],
