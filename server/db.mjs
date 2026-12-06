@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { initFeatures, seedFeatures } from './features.mjs';
 import { initActivity, professionalAvailabilityColumn } from './activity.mjs';
+import { initJobs } from './jobs.mjs';
 
 const cities = [
   ['baku', 'Bakı', [['nasimi', 'Nəsimi'], ['yasamal', 'Yasamal'], ['narimanov', 'Nərimanov'], ['khatai', 'Xətai'], ['sabail', 'Səbail'], ['binagadi', 'Binəqədi'], ['sabunchu', 'Sabunçu'], ['surakhani', 'Suraxanı'], ['nizamibaku', 'Nizami'], ['qaradagh', 'Qaradağ'], ['khazar', 'Xəzər'], ['pirallahi', 'Pirallahı']]],
@@ -190,6 +191,7 @@ export function openDatabase(file) {
     coreSchema(db);
     initActivity(db);
     initFeatures(db);
+    initJobs(db);
     seedCatalog(db);
   });
   return db;

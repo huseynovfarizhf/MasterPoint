@@ -10,11 +10,10 @@ import {
   View,
   useWindowDimensions,
 } from 'react-native';
-import { LinearGradient } from 'expo-linear-gradient';
 import {
-  ArrowDownUp, ArrowLeft, ArrowRight, Armchair, Bookmark, BriefcaseBusiness, ChevronDown,
+  ArrowDownUp, ArrowLeft, ArrowRight, Armchair, Bookmark, BriefcaseBusiness, ChevronDown, Plus,
   Droplet, Flame, Hammer, KeyRound, MapPin, PaintRoller, Search, SlidersHorizontal, Snowflake, SprayCan,
-  Sparkles, Star, Wrench, X, Zap,
+  Star, Wrench, X, Zap,
 } from 'lucide-react-native';
 import { api, imageUri, type Catalog, type Professional } from './api';
 import { allFilters, availabilityColors, categoryName, discoveryQuery, professionalArea, type Filters, type Sort } from './discovery';
@@ -22,21 +21,21 @@ import { useLiveRevision } from './live';
 import { colors, contentWidth, type T } from './theme';
 import type { Locale } from './i18n';
 
-const hero = require('../assets/hero.jpg');
-const wideHero = require('../assets/hero-wide.jpg');
+const hero = require('../assets/home-repair.jpg');
 
 const icons = [
-  { id: 'electrical', Icon: Zap, ink: '#2756EF', fill: '#EDF2FF' },
-  { id: 'plumbing', Icon: Droplet, ink: '#0876B7', fill: '#E7F6FC' },
-  { id: 'repair', Icon: Hammer, ink: '#9E5C15', fill: '#FFF2DF' },
-  { id: 'heating', Icon: Flame, ink: '#AA4F1C', fill: '#FFF0E7' },
-  { id: 'air', Icon: Snowflake, ink: '#2861BF', fill: '#ECF4FF' },
-  { id: 'furniture', Icon: Armchair, ink: '#7456B8', fill: '#F3EEFF' },
-  { id: 'painting', Icon: PaintRoller, ink: '#09775D', fill: '#E8F7F1' },
-  { id: 'cleaning', Icon: SprayCan, ink: '#186B80', fill: '#E8F7F8' },
-  { id: 'locksmith', Icon: KeyRound, ink: '#77592C', fill: '#FAF1E5' },
-  { id: 'other', Icon: Wrench, ink: '#54647D', fill: '#EDF1F7' },
+  { id: 'plumbing', Icon: Droplet },
+  { id: 'electrical', Icon: Zap },
+  { id: 'painting', Icon: PaintRoller },
+  { id: 'repair', Icon: Hammer },
+  { id: 'heating', Icon: Flame },
+  { id: 'air', Icon: Snowflake },
+  { id: 'furniture', Icon: Armchair },
+  { id: 'cleaning', Icon: SprayCan },
+  { id: 'locksmith', Icon: KeyRound },
+  { id: 'other', Icon: Wrench },
 ];
+const categoryOrder = new Map(icons.map(({ id }, index) => [id, index]));
 
 type DiscoveryProps = {
   catalog: Catalog;
@@ -45,6 +44,7 @@ type DiscoveryProps = {
   filters: Filters;
   onFilters: (filters: Filters) => void;
   onSearch: (filters: Filters) => void;
+  onPostJob?: (cityId: string) => void;
   onProfessional: (id: string) => void;
   onProfessionalSignup: () => void;
   saved: string[];
@@ -57,14 +57,14 @@ type Option = { id: string; name: string };
 type Result = { items: Professional[]; hasMore: boolean };
 
 function Select({
-  icon, label, value, options, onSelect, dark = false,
+  icon, label, value, options, onSelect, alignEnd = false,
 }: {
   icon?: ReactNode;
   label: string;
   value: string;
   options: Option[];
   onSelect: (id: string) => void;
-  dark?: boolean;
+  alignEnd?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -74,7 +74,7 @@ function Select({
         accessibilityLabel={label + ': ' + (options.find((item) => item.id === value)?.name ?? '')}
         accessibilityState={{ expanded: open }}
         onPress={() => setOpen(!open)}
-        style={[styles.selectTrigger, dark && styles.compactSelect]}
+        style={styles.selectTrigger}
       >
         {icon}
         <Text style={styles.selectText} numberOfLines={1}>
@@ -83,7 +83,7 @@ function Select({
         <ChevronDown color="#6A7893" size={15} />
       </Pressable>
       {open && (
-        <View style={styles.options}>
+        <View style={[styles.options, alignEnd && styles.optionsEnd]}>
           <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={styles.optionScroll}>
             {options.map((item) => (
               <Pressable
@@ -103,94 +103,76 @@ function Select({
   );
 }
 
-function MarketplaceHero({ catalog, filters, onSearch, t, compact }: {
-  catalog: Catalog; filters: Filters; onSearch: (filters: Filters) => void; t: T; compact: boolean;
+function MarketplaceHero({ catalog, city, setCity, onSearch, onPostJob, t, compact }: {
+  catalog: Catalog;
+  city: string;
+  setCity: (id: string) => void;
+  onSearch: DiscoveryProps['onSearch'];
+  onPostJob: DiscoveryProps['onPostJob'];
+  t: T;
+  compact: boolean;
 }) {
-  const [q, setQ] = useState(filters.q);
-  const [city, setCity] = useState(filters.city);
-  const submit = () => onSearch({ ...allFilters, q: q.trim(), city });
+  const photo = (
+    <View style={[styles.heroPhotoFrame, compact && styles.heroPhotoFrameMobile]}>
+      <Image source={hero} style={styles.heroPhoto} resizeMode="cover" />
+    </View>
+  );
   return (
     <View style={[styles.hero, compact && styles.heroMobile]}>
-      <Image source={compact ? hero : wideHero} style={[styles.heroPhoto, compact && styles.heroPhotoMobile]} resizeMode="cover" />
-      <LinearGradient
-        pointerEvents="none"
-        colors={compact ? ['#101E3EF8', '#101E3EAE', '#101E3E35'] : ['#101E3E', '#101E3E', '#101E3E66', '#101E3E00']}
-        locations={compact ? [0, 0.56, 1] : [0, 0.37, 0.63, 1]}
-        start={{ x: 0, y: 0.1 }}
-        end={{ x: 1, y: 0.1 }}
-        style={[StyleSheet.absoluteFill, styles.heroGradient, compact && styles.heroGradientMobile]}
-      />
-      <View style={[styles.heroContent, compact && styles.heroContentMobile]}>
-        <View style={styles.heroBadge}>
-          <Sparkles size={13} color="#9AB0FF" />
-          <Text style={styles.heroBadgeText}>{t('heroBadge')}</Text>
-        </View>
-        <Text accessibilityRole="header" style={[styles.heroTitle, compact && styles.heroTitleMobile]}>
-          {t('heroLine1')}{'\n'}<Text style={styles.heroAccent}>{t('heroLine2')}</Text>
-        </Text>
-        <Text style={styles.heroCopy}>{t('heroBody')}</Text>
-        <View style={[styles.heroSearch, compact && styles.heroSearchMobile]}>
+      <View style={[styles.heroContent, compact ? styles.heroContentMobile : styles.heroContentWide]}>
+        <View style={[styles.heroHeading, compact && styles.heroHeadingMobile]}>
           <View style={[styles.heroCity, compact && styles.heroCityMobile]}>
             <Select
-              dark
-              icon={<MapPin color={colors.primary} size={17} />}
+              icon={<MapPin color={colors.ink} size={17} />}
               label={t('cityLabel')}
               value={city}
-              options={[{ id: '', name: t(compact ? 'cityLabel' : 'allCities') }, ...catalog.cities]}
+              options={[{ id: '', name: t('allCities') }, ...catalog.cities]}
               onSelect={setCity}
+              alignEnd={compact}
             />
           </View>
-          <View style={styles.heroInputWrap}>
-            <Search size={18} color="#77839C" />
-            <TextInput
-              accessibilityLabel={t('searchHint')}
-              autoCapitalize="none"
-              autoCorrect={false}
-              placeholder={t('searchHint')}
-              placeholderTextColor="#69768D"
-              style={styles.heroInput}
-              value={q}
-              onChangeText={setQ}
-              onSubmitEditing={submit}
-              returnKeyType="search"
-            />
-          </View>
-          <Pressable accessibilityRole="button" accessibilityLabel={t('searchButton')} onPress={submit} style={({ pressed }) => [styles.heroButton, pressed && styles.actionPressed]}>
-            <Search color="white" size={17} />
-            {!compact && <Text style={styles.primaryText}>{t('searchButton')}</Text>}
+          <Text accessibilityRole="header" style={[styles.heroTitle, compact && styles.heroTitleMobile]}>
+            {t('jobs.homeTitle')}
+          </Text>
+        </View>
+        {compact && photo}
+        <View style={[styles.heroActions, compact && styles.heroActionsMobile]}>
+          {onPostJob && (
+            <Pressable accessibilityRole="button" onPress={() => onPostJob(city)} style={({ pressed }) => [styles.heroButton, styles.heroAction, pressed && styles.actionPressed]}>
+              <Plus color="white" size={19} />
+              <Text style={styles.heroPrimaryText}>{t('jobs.postJob')}</Text>
+            </Pressable>
+          )}
+          <Pressable accessibilityRole="button" onPress={() => onSearch({ ...allFilters, city })} style={({ pressed }) => [styles.heroAction, styles.heroBrowse, pressed && styles.optionActive]}>
+            <Text style={styles.heroBrowseText}>{t('jobs.browseProfessionals')}</Text>
+            {!compact && <ArrowRight color={colors.primary} size={18} />}
           </Pressable>
         </View>
       </View>
+      {!compact && photo}
     </View>
   );
 }
 
-function Categories({ catalog, active, choose, compact, t }: {
-  catalog: Catalog; active?: string; choose: (id: string) => void; compact: boolean; t: T;
+function Categories({ catalog, choose, compact, t }: {
+  catalog: Catalog; choose: (id: string) => void; compact: boolean; t: T;
 }) {
-  const entries = catalog.categories.map((item) => {
-    const visual = icons.find(({ id }) => id === item.id) ?? icons[icons.length - 1]!;
-    return { ...item, ...visual, id: item.id };
-  });
+  const entries = [...catalog.categories].sort((a, b) => (categoryOrder.get(a.id) ?? icons.length) - (categoryOrder.get(b.id) ?? icons.length));
 
-  const cards = entries.map(({ id, Icon, ink, fill }) => (
-        <Pressable
-          key={id}
-          accessibilityRole="button"
-          accessibilityState={{ selected: active === id }}
-          style={({ pressed }) => [
-            styles.categoryCard,
-            compact && styles.categoryMobile,
-            (pressed || active === id) && styles.categorySelected,
-          ]}
-          onPress={() => choose(active === id ? '' : id)}
-        >
-          <View style={[styles.categoryIcon, { backgroundColor: fill }]}>
-            <Icon size={22} color={ink} strokeWidth={2} />
-          </View>
-          <Text numberOfLines={2} style={styles.categoryLabel}>{categoryName(id, catalog, t)}</Text>
-        </Pressable>
-  ));
+  const cards = entries.map(({ id }) => {
+    const Icon = icons.find((icon) => icon.id === id)?.Icon ?? Wrench;
+    return (
+      <Pressable
+        key={id}
+        accessibilityRole="button"
+        style={({ pressed }) => [styles.categoryCard, compact && styles.categoryMobile, pressed && styles.categorySelected]}
+        onPress={() => choose(id)}
+      >
+        <Icon size={24} color={colors.ink} strokeWidth={1.75} />
+        <Text numberOfLines={2} style={styles.categoryLabel}>{categoryName(id, catalog, t)}</Text>
+      </Pressable>
+    );
+  });
 
   if (compact) {
     return (
@@ -222,8 +204,9 @@ function PortfolioThumbs({ item }: { item: Professional }) {
   );
 }
 
-function ProfessionalCard({ item, catalog, locale, t, saved, open, toggle }: {
+function ProfessionalCard({ item, catalog, locale, t, saved, open, toggle, compactHome }: {
   item: Professional; catalog: Catalog; locale: Locale; t: T; saved: boolean; open: () => void; toggle: () => void;
+  compactHome: boolean;
 }) {
   const name = item.firstName + ' ' + item.lastName;
   const availability = item.effectiveAvailability === 'away' ? 'away' : item.availability;
@@ -262,7 +245,7 @@ function ProfessionalCard({ item, catalog, locale, t, saved, open, toggle }: {
             <Text style={[styles.availabilityText, { color: display.ink }]}>{t('status.' + availability)}</Text>
           </View>
         </View>
-        <PortfolioThumbs item={item} />
+        {!compactHome && <PortfolioThumbs item={item} />}
         <View style={styles.proFooter}>
           <View style={styles.rating}>
             <Star size={16} color="#E6A518" fill="#F5B82A" />
@@ -289,7 +272,7 @@ function useResults(mode: DiscoveryProps['mode'], filters: Filters, saved: strin
   const [hasMore, setHasMore] = useState(false);
   const [limit, setLimit] = useState(1);
   const [retry, setRetry] = useState(0);
-  const initialQuery = discoveryQuery(mode === 'home' ? allFilters : filters, 1);
+  const initialQuery = discoveryQuery(filters, 1);
   const savedKey = mode === 'saved' ? saved.join('|') : '';
   const key = mode + ':' + initialQuery + ':' + savedKey;
   const lastKey = useRef('');
@@ -341,12 +324,14 @@ function useResults(mode: DiscoveryProps['mode'], filters: Filters, saved: strin
 
 export function Discover({
   catalog, t, locale, filters, onFilters, onSearch, onProfessional, saved, onSave,
-  mode, onHome, onProfessionalSignup,
+  mode, onHome, onProfessionalSignup, onPostJob,
 }: DiscoveryProps) {
   const { width } = useWindowDimensions();
   const compact = width < 760;
   const oneColumn = width < 660;
-  const result = useResults(mode, filters, saved);
+  const [homeCity, setHomeCity] = useState(filters.city);
+  const homeFilters = { ...allFilters, city: homeCity };
+  const result = useResults(mode, mode === 'home' ? homeFilters : filters, saved);
   const [typed, setTyped] = useState(filters.q);
   const city = catalog.cities.find((item) => item.id === filters.city);
   const items = mode === 'home' ? result.items.slice(0, 6) : result.items;
@@ -359,24 +344,21 @@ export function Discover({
       <View style={[styles.page, compact && styles.pageMobile]}>
         {mode === 'home' && (
           <>
-            <MarketplaceHero catalog={catalog} filters={filters} t={t} compact={compact} onSearch={onSearch} />
+            <MarketplaceHero catalog={catalog} city={homeCity} setCity={setHomeCity} t={t} compact={compact} onSearch={onSearch} onPostJob={onPostJob} />
             <View style={styles.section}>
               <View style={styles.sectionHeading}>
                 <Text accessibilityRole="header" style={styles.sectionTitle}>{t('categoriesTitle')}</Text>
-                <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={() => onSearch(allFilters)}>
+                <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={() => onSearch(homeFilters)}>
                   <Text style={styles.inlineActionText}>{t('allCategories')}</Text>
                   <ArrowRight size={15} color={colors.primary} />
                 </Pressable>
               </View>
-              <Categories catalog={catalog} choose={(category) => onSearch({ ...allFilters, category })} compact={compact} t={t} />
+              <Categories catalog={catalog} choose={(category) => onSearch({ ...homeFilters, category })} compact={compact} t={t} />
             </View>
             <View style={[styles.section, styles.featuredSection]}>
               <View style={styles.sectionHeading}>
-                <View style={styles.headingBody}>
-                  <Text accessibilityRole="header" style={styles.sectionTitle}>{t('featuredTitle')}</Text>
-                  <Text style={styles.sectionCopy}>{t('featuredBody')}</Text>
-                </View>
-                <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={() => onSearch(allFilters)}>
+                <Text accessibilityRole="header" style={[styles.sectionTitle, styles.headingBody]}>{t(homeCity ? 'jobs.nearbyProfessionals' : 'featuredTitle')}</Text>
+                <Pressable accessibilityRole="button" style={styles.inlineAction} onPress={() => onSearch(homeFilters)}>
                   <Text style={styles.inlineActionText}>{t('seeAll')}</Text>
                   <ArrowRight size={15} color={colors.primary} />
                 </Pressable>
@@ -456,7 +438,11 @@ export function Discover({
             {mode === 'saved' ? <Bookmark color={colors.primary} size={30} /> : <Search color={colors.primary} size={30} />}
             <Text style={styles.emptyTitle}>{t(mode === 'saved' ? 'savedTitle' : 'noResults')}</Text>
             <Text style={styles.sectionCopy}>{t(mode === 'saved' ? 'savedEmpty' : 'noResultsBody')}</Text>
-            <Pressable accessibilityRole="button" onPress={() => mode === 'saved' ? onSearch(allFilters) : onFilters(allFilters)} style={styles.secondaryButton}>
+            <Pressable accessibilityRole="button" onPress={() => {
+              if (mode === 'saved') onSearch(allFilters);
+              else if (mode === 'home') setHomeCity('');
+              else onFilters(allFilters);
+            }} style={styles.secondaryButton}>
               <Text style={styles.inlineActionText}>{t(mode === 'saved' ? 'welcomeAction' : 'resetFilters')}</Text>
             </Pressable>
           </View>
@@ -464,7 +450,7 @@ export function Discover({
           <View style={styles.cardsGrid}>
             {items.map((item) => (
               <View key={item.id} style={[styles.cardColumn, oneColumn ? styles.cardSingle : width < 1020 ? styles.cardHalf : styles.cardThird]}>
-                <ProfessionalCard item={item} catalog={catalog} t={t} locale={locale} saved={saved.includes(item.id)} open={() => onProfessional(item.id)} toggle={() => onSave(item.id)} />
+                <ProfessionalCard item={item} catalog={catalog} t={t} locale={locale} saved={saved.includes(item.id)} open={() => onProfessional(item.id)} toggle={() => onSave(item.id)} compactHome={mode === 'home' && oneColumn} />
               </View>
             ))}
           </View>
@@ -497,27 +483,27 @@ const styles = StyleSheet.create({
   scrollInner: { flexGrow: 1 },
   page: { width: '100%', maxWidth: contentWidth + 48, alignSelf: 'center', paddingHorizontal: 24, paddingTop: 27, paddingBottom: 46 },
   pageMobile: { paddingHorizontal: 16, paddingTop: 16, paddingBottom: 26 },
-  hero: { backgroundColor: colors.navy, borderRadius: 22, position: 'relative', minHeight: 345, zIndex: 4 },
-  heroMobile: { minHeight: 320, borderRadius: 17 },
-  heroGradient: { borderRadius: 22 },
-  heroGradientMobile: { borderRadius: 17 },
-  heroPhoto: { position: 'absolute', right: 0, top: 0, bottom: 0, width: '67%', height: '100%', borderTopRightRadius: 22, borderBottomRightRadius: 22 },
-  heroPhotoMobile: { width: '100%', borderRadius: 17, opacity: 0.82 },
-  heroContent: { alignItems: 'flex-start', paddingVertical: 34, paddingHorizontal: 39, maxWidth: 650 },
-  heroContentMobile: { maxWidth: '100%', paddingHorizontal: 19, paddingVertical: 26 },
-  heroBadge: { flexDirection: 'row', alignItems: 'center', gap: 7, paddingHorizontal: 10, paddingVertical: 6, backgroundColor: '#263A618F', borderWidth: 1, borderColor: '#4C6185', borderRadius: 20 },
-  heroBadgeText: { color: '#C5D1EE', fontWeight: '700', fontSize: 10, letterSpacing: 1.1 },
-  heroTitle: { color: 'white', fontSize: 52, fontWeight: '800', lineHeight: 54, letterSpacing: -2.4, marginTop: 13 },
-  heroAccent: { color: '#90A9FF' },
-  heroTitleMobile: { fontSize: 36, lineHeight: 39, letterSpacing: -1.1 },
-  heroCopy: { marginTop: 11, color: '#D1DBEB', fontSize: 14, lineHeight: 21, maxWidth: 400 },
-  heroSearch: { backgroundColor: 'white', borderRadius: 12, flexDirection: 'row', alignItems: 'center', padding: 5, marginTop: 22, width: '100%', minHeight: 53, zIndex: 5 },
-  heroSearchMobile: { marginTop: 19 },
-  heroCity: { flexBasis: '29%', borderRightWidth: 1, borderRightColor: colors.line, zIndex: 3 },
-  heroCityMobile: { flexBasis: '34%' },
-  heroInputWrap: { flex: 1, flexDirection: 'row', alignItems: 'center', paddingHorizontal: 9, gap: 8 },
-  heroInput: { flex: 1, minWidth: 0, paddingVertical: 10, color: colors.ink, fontSize: 14 },
+  hero: { flexDirection: 'row', alignItems: 'stretch', borderRadius: 24, gap: 16, padding: 14, position: 'relative', zIndex: 4, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line },
+  heroMobile: { flexDirection: 'column', padding: 0, backgroundColor: 'transparent', borderWidth: 0 },
+  heroPhotoFrame: { width: '53%', minHeight: 300, borderRadius: 17, backgroundColor: colors.line, overflow: 'hidden' },
+  heroPhotoFrameMobile: { width: '100%', aspectRatio: 1.8, minHeight: 0, maxHeight: 262, borderRadius: 14 },
+  heroPhoto: { width: '100%', height: '100%', position: 'absolute' },
+  heroContent: { minWidth: 0 },
+  heroContentWide: { flex: 1, justifyContent: 'center', paddingVertical: 18, paddingHorizontal: 20, gap: 23 },
+  heroContentMobile: { gap: 14 },
+  heroHeading: { gap: 12, zIndex: 5 },
+  heroHeadingMobile: { gap: 8 },
+  heroCity: { alignSelf: 'flex-start', width: 136, borderWidth: 1, borderColor: colors.line, borderRadius: 9, backgroundColor: colors.surface, zIndex: 3 },
+  heroCityMobile: { alignSelf: 'flex-end' },
+  heroTitle: { color: colors.ink, fontSize: 50, fontWeight: '800', lineHeight: 53, letterSpacing: -1.9 },
+  heroTitleMobile: { fontSize: 37, lineHeight: 40, letterSpacing: -1.15 },
+  heroActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 10 },
+  heroActionsMobile: { flexDirection: 'column', flexWrap: 'nowrap' },
+  heroAction: { alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 8, minHeight: 48, borderRadius: 11, paddingHorizontal: 15, paddingVertical: 10 },
   heroButton: { minHeight: 42, alignItems: 'center', justifyContent: 'center', flexDirection: 'row', gap: 7, backgroundColor: colors.primary, paddingHorizontal: 13, paddingVertical: 8, borderRadius: 9 },
+  heroBrowse: { borderWidth: 1, borderColor: colors.primary, backgroundColor: colors.surface },
+  heroPrimaryText: { color: 'white', fontSize: 16, fontWeight: '800', textAlign: 'center' },
+  heroBrowseText: { color: colors.primary, fontSize: 16, fontWeight: '800', textAlign: 'center' },
   actionPressed: { backgroundColor: '#1D41CB' },
   primaryText: { color: 'white', fontSize: 14, fontWeight: '700' },
   section: { marginTop: 26 },
@@ -528,11 +514,10 @@ const styles = StyleSheet.create({
   inlineAction: { flexDirection: 'row', flexShrink: 1, alignItems: 'center', gap: 6, minHeight: 38 },
   inlineActionText: { color: colors.primary, fontSize: 13, fontWeight: '700' },
   categoriesGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 9 },
-  categoryCard: { flex: 1, minWidth: 80, backgroundColor: 'white', borderWidth: 1, borderColor: colors.line, borderRadius: 13, minHeight: 92, alignItems: 'center', justifyContent: 'center', gap: 8, padding: 7 },
+  categoryCard: { flex: 1, minWidth: 82, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.line, borderRadius: 12, minHeight: 76, alignItems: 'center', justifyContent: 'center', gap: 7, padding: 8 },
   categoryRail: { flexDirection: 'row', alignItems: 'stretch', gap: 8 },
-  categoryMobile: { flex: 0, width: 88, minHeight: 81 },
+  categoryMobile: { flex: 0, width: 107, minHeight: 76 },
   categorySelected: { backgroundColor: '#F4F7FF', borderColor: '#B7C7F5' },
-  categoryIcon: { width: 40, height: 39, borderRadius: 11, alignItems: 'center', justifyContent: 'center' },
   categoryLabel: { color: colors.ink, fontSize: 12, textAlign: 'center', fontWeight: '700' },
   featuredSection: { marginTop: 26 },
   cardsGrid: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -6 },
@@ -582,9 +567,9 @@ const styles = StyleSheet.create({
   select: { position: 'relative', zIndex: 1 },
   activeSelect: { zIndex: 20 },
   selectTrigger: { flexDirection: 'row', alignItems: 'center', gap: 6, minHeight: 37, paddingHorizontal: 9 },
-  compactSelect: { minHeight: 39, paddingHorizontal: 7 },
   selectText: { flex: 1, minWidth: 0, fontSize: 13, color: colors.ink, fontWeight: '700' },
   options: { position: 'absolute', top: '100%', left: 0, minWidth: '100%', width: 205, zIndex: 100, backgroundColor: 'white', borderWidth: 1, borderColor: colors.line, borderRadius: 10, elevation: 8, shadowColor: '#142344', shadowOpacity: 0.16, shadowRadius: 16, shadowOffset: { width: 0, height: 7 }, padding: 4 },
+  optionsEnd: { left: undefined, right: 0 },
   optionScroll: { maxHeight: 220 },
   option: { paddingHorizontal: 9, minHeight: 38, justifyContent: 'center', borderRadius: 6 },
   optionActive: { backgroundColor: colors.blueTint },

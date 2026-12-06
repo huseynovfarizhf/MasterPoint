@@ -208,7 +208,7 @@ function ownProfessional(ctx) {
   return profile;
 }
 
-function textValue(ctx, input, maxLength, { required = false, name = 'text' } = {}) {
+export function textValue(ctx, input, maxLength, { required = false, name = 'text' } = {}) {
   if (input == null && !required) return null;
   if (typeof input !== 'string') ctx.fail(400, 'invalid_input', { field: name });
   const text = input.normalize('NFC').trim();
